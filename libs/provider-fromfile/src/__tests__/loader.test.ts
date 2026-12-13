@@ -21,9 +21,9 @@ afterEach(() => {
 
 describe('resolveFilePath', () => {
   test('a trimmed LLAMACTL_PROVIDERS_FILE wins over DEV_STORAGE', () => {
-    expect(
-      resolveFilePath({ LLAMACTL_PROVIDERS_FILE: '  /x/p.yaml  ', DEV_STORAGE: '/d' }),
-    ).toBe('/x/p.yaml');
+    expect(resolveFilePath({ LLAMACTL_PROVIDERS_FILE: '  /x/p.yaml  ', DEV_STORAGE: '/d' })).toBe(
+      '/x/p.yaml',
+    );
   });
 
   test('a whitespace-only LLAMACTL_PROVIDERS_FILE falls through to DEV_STORAGE', () => {
@@ -166,4 +166,19 @@ describe('resolveApiKeyRef', () => {
     writeFileSync(join(dir, 'hother', 'ref.txt'), 'expanded-marker-7731\n');
     expect(resolveApiKeyRef('~other/ref.txt', { HOME: join(dir, 'h') })).toBe('');
   });
+});
+test('managed entries and references cannot enter the unmetered registry', () => {
+  const path = join(dir, 'managed.yaml');
+  writeFileSync(
+    path,
+    JSON.stringify({
+      providers: [
+        { name: 'managed', kind: 'openai', mode: 'DISABLED', apiKeyRef: '$SIRIUS_INCLUDED_O' },
+        { name: 'legacy', kind: 'openai', apiKeyRef: ' $SIRIUS_INCLUDED_A ' },
+        { name: 'scoped', kind: 'anthropic', poolId: 'one' },
+      ],
+    }),
+  );
+  expect(loadProvidersFile(path)).toEqual([]);
+  expect(resolveApiKeyRef('$SIRIUS_INCLUDED_O', { SIRIUS_INCLUDED_O: 'fixture' })).toBe('');
 });

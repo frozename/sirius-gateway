@@ -1,5 +1,7 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { IncludedService } from './included/service';
+import { IncludedController } from './included/controller';
+import { Controller, Get, Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { LoggerModule } from 'nestjs-pino';
 import { SiriusCoreModule } from '@sirius/core';
 import { AuthModule } from '@sirius/auth';
@@ -20,41 +22,68 @@ import { EmbeddingsController } from './controllers/embeddings.controller';
 import { ModelsController } from './controllers/models.controller';
 import { HealthController } from './controllers/health.controller';
 
+const profile = process.env.SIRIUS_PROFILE;
+if (profile !== undefined && profile !== 'included-loopback' && profile !== 'default')
+  throw Error('Unknown Sirius profile');
+export const privateProfile = profile === 'included-loopback';
+@Controller()
+class PrivateHealth {
+  @Get('health')
+  health() {
+    return {
+      service: 'sirius-gateway',
+      status: 'ok',
+      profile: 'included-loopback',
+      admissionEnabled: process.env.SIRIUS_INCLUDED_ENABLE === '1',
+    };
+  }
+}
+
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
+      ignoreEnvFile: privateProfile,
       envFilePath: ['.env.local', '.env'],
     }),
     LoggerModule.forRoot(createLoggerConfig()),
 
-    // Core
-    SiriusCoreModule,
+    ...(privateProfile
+      ? []
+      : [
+          // Core
+          SiriusCoreModule,
 
-    // Cross-cutting
-    AuthModule,
-    ObservabilityModule,
-    PolicyModule,
+          // Cross-cutting
+          AuthModule,
+          ObservabilityModule,
+          PolicyModule,
 
-    // Domain
-    OpenAiCompatModule,
-    ModelRegistryModule,
-    RoutingModule,
+          // Domain
+          OpenAiCompatModule,
+          ModelRegistryModule,
+          RoutingModule,
 
-    // Providers (async config from env)
-    OpenAiProviderModule.forRootAsync(),
-    AnthropicProviderModule.forRootAsync(),
-    OllamaProviderModule.forRootAsync(),
-    LlamactlProviderModule.forRootAsync(),
-    FromFileProviderModule.forRootAsync(),
+          // Providers (async config from env)
+          OpenAiProviderModule.forRootAsync(),
+          AnthropicProviderModule.forRootAsync(),
+          OllamaProviderModule.forRootAsync(),
+          LlamactlProviderModule.forRootAsync(),
+          FromFileProviderModule.forRootAsync(),
+        ]),
   ],
   controllers: [
-    HealthController,
-    ChatCompletionsController,
-    ResponsesController,
-    EmbeddingsController,
-    ModelsController,
+    IncludedController,
+    ...(privateProfile
+      ? [PrivateHealth]
+      : [
+          HealthController,
+          ChatCompletionsController,
+          ResponsesController,
+          EmbeddingsController,
+          ModelsController,
+        ]),
   ],
-  providers: [GatewayService],
+  providers: privateProfile ? [IncludedService] : [GatewayService, IncludedService],
 })
 export class AppModule {}

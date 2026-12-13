@@ -1,0 +1,313 @@
+import { createE2eApp } from '../../../../../apps/sirius-api/src/__tests__/e2e-setup.ts';
+import { IncludedService } from '../../../../../apps/sirius-api/src/included/service.ts';
+import {
+  digest,
+  approvedBody,
+  loadIncluded,
+} from '../../../../../apps/sirius-api/src/included/config.ts';
+import { Ledger } from '../../../../../libs/sirius-policy/src/credits/ledger.ts';
+import { fake } from './events';
+const [llama, pen, pi] = process.argv.slice(2);
+const { startAgentServer } = await import(llama + '/packages/remote/src/server/serve.ts');
+const { includedCostStatus, includedCapacity, includedForecast } = await import(
+  llama + '/packages/remote/src/config/managed-sirius-client.ts'
+);
+import { mkdtempSync, writeFileSync } from 'node:fs';
+if (process.env.NODE_ENV !== 'test' || !process.env.HOME || !pi)
+  throw Error('requires isolated test home and three checkout paths');
+const root = mkdtempSync(process.env.HOME! + '/isolated-'),
+  dir = mkdtempSync(root + '/rehearse-');
+async function exercise(k: string, port = '', trial = '') {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      '--no-install',
+      '--no-env-file',
+      '--preload',
+      import.meta.dir + '/loopback.ts',
+      import.meta.dir + '/driver.ts',
+      pen,
+      pi,
+      k,
+      port,
+    ],
+    {
+      env: { PATH: process.env.PATH, HOME: root, TRIAL: trial || crypto.randomUUID() },
+      stdout: 'inherit',
+      stderr: 'inherit',
+    },
+  );
+  if ((await child.exited) !== 0) throw Error(k + ' failed');
+}
+for (const k of ['claude', 'openai']) await exercise(k);
+const app = await createE2eApp();
+const token = crypto.randomUUID(),
+  internal = crypto.randomUUID();
+const inventory = dir + '/inventory',
+  policy = dir + '/policy',
+  relay = dir + '/relay',
+  ledger = dir + '/ledger';
+Object.assign(process.env, {
+  LLAMACTL_PROVIDERS_FILE: inventory,
+  SIRIUS_INCLUDED_ENABLE: '1',
+  SIRIUS_INCLUDED_POLICY: policy,
+  SIRIUS_INCLUDED_DB: ledger,
+  SIRIUS_INCLUDED_O: crypto.randomUUID(),
+  SIRIUS_INCLUDED_A: crypto.randomUUID(),
+  LLAMACTL_INCLUDED_RELAY_FILE: relay,
+});
+await Bun.write(
+  inventory,
+  (await Bun.file(import.meta.dir + '/../disabled.yaml').text()).replaceAll(
+    'DISABLED',
+    'STRICT_INCLUDED_ONLY',
+  ),
+);
+const bench = Array.from({ length: 96 }, (_, i) => ({
+  model: 'openai-fast',
+  input: 'Synthetic fixture ' + i,
+  stream: true,
+  max_output_tokens: 1024,
+}));
+const probeToken = crypto.randomUUID();
+const benchToken = crypto.randomUUID(),
+  benchInternal = crypto.randomUUID();
+const approvedDigests = await Promise.all(
+  ['a', 'o'].map(async (k) =>
+    digest(JSON.stringify(approvedBody(await Bun.file(root + '/' + k + '.json').json()))),
+  ),
+);
+await Bun.write(
+  policy,
+  JSON.stringify({
+    schemaVersion: 1,
+    clients: [
+      {
+        name: 'timing',
+        background: true,
+        classification: 'public',
+        aliases: ['openai-fast'],
+        limitNanos: '2000000000',
+        maxOutput: 4096,
+        approvals: bench.map((body) => ({
+          resource: body.model,
+          digest: digest(JSON.stringify(body)),
+        })),
+        tokenHash: digest(benchInternal),
+      },
+      {
+        name: 'trial',
+        classification: 'public',
+        aliases: ['openai-fast', 'anthropic-fast'],
+        limitNanos: '2000000000',
+        maxOutput: 4096,
+        approvals: approvedDigests.map((digest, i) => ({
+          digest,
+          resource: i ? 'openai-fast' : 'anthropic-fast',
+        })),
+        tokenHash: digest(internal),
+      },
+    ],
+  }),
+);
+const db = new Ledger(ledger, true);
+const { providers, manifestHash } = loadIncluded();
+const now = Date.now();
+for (const p of providers)
+  if (
+    !db.importGrant({
+      kind: p.kind,
+      poolId: p.poolId,
+      credentialHash: digest(process.env[p.apiKeyRef.slice(1)]!),
+      manifestHash,
+      org: 'testing',
+      lot: 'trial',
+      generation: 1,
+      revision: 1,
+      issuedAt: now - 9999,
+      observedAt: now,
+      expiresAt: now + 86400000,
+      evidenceUntil: now + 3600000,
+      grantNanos: '5000000000',
+      remainingNanos: '5000000000',
+      limitNanos: '2000000000',
+      externalNanos: '0',
+      marginNanos: '100000000',
+      proof: digest('offline'),
+      isolated: true,
+      noPaidLiability: true,
+      autoRecharge: false,
+      noPurchasedFunds: true,
+      exclusive: true,
+      pricesConfirmed: true,
+    })
+  )
+    throw Error('grant');
+const svc = app.get(IncludedService);
+
+Object.assign(svc, {
+  send: async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    return fake(body);
+  },
+});
+
+await app.listen(0, '127.0.0.1');
+const direct = await app.getUrl();
+Object.assign(process.env, {
+  SIRIUS_INCLUDED_STATUS_URL: direct + '/included/v1/status',
+  SIRIUS_INCLUDED_STATUS_TOKEN: crypto.randomUUID(),
+  LLAMACTL_SIRIUS_PROVIDERS: inventory,
+});
+writeFileSync(dir + '/bench', benchInternal, { mode: 0o600 });
+writeFileSync(dir + '/token', internal, { mode: 0o600 });
+await Bun.write(
+  relay,
+  JSON.stringify({
+    schemaVersion: 1,
+    port: Number(new URL(direct).port),
+    clients: [
+      { tokenHash: digest(benchToken), tokenFile: dir + '/bench' },
+      { tokenHash: digest(token), tokenFile: dir + '/token' },
+      { tokenHash: digest(probeToken), tokenFile: dir + '/token', discoveryOnly: true },
+    ],
+  }),
+);
+const agent = startAgentServer({ tokenHash: digest(crypto.randomUUID()) });
+try {
+  if ((await includedCapacity()).filter((p) => p.available).length !== 2)
+    throw Error('expected two approved aliases');
+  let probeTime = Date.now();
+  const { createLocalSeatHealthService, LOCAL_SEAT_HEALTH_TTL_MS } = await import(
+    pen + '/packages/daemon/src/services/local-seat-health.ts'
+  );
+  const health = createLocalSeatHealthService({
+    agents: () =>
+      ['openai-fast', 'anthropic-fast'].map((name) => ({
+        name,
+        adapter: 'stdio-acp',
+        health: {
+          url: agent.url + '/included/v1',
+          bearer_file: dir + '/probe',
+          expect_model: name,
+        },
+      })),
+    readFile: async () => probeToken,
+    now: () => probeTime,
+  });
+  if (health.getUnhealthyAgents().size !== 2) throw Error('unprobed seats must be unavailable');
+  await health.refresh();
+  if (health.getUnhealthyAgents().size !== 0) throw Error('approved seats missing');
+  for (const k of ['claude', 'openai']) {
+    await exercise(k, new URL(agent.url).port, token);
+    probeTime += LOCAL_SEAT_HEALTH_TTL_MS;
+    await health.refresh();
+    const denied = health.getUnhealthyAgents();
+    if (!denied.has('anthropic-fast') || denied.has('openai-fast') !== (k === 'openai'))
+      throw Error('seat discovery drift');
+  }
+  for (const p of providers) {
+    const state = db.status(p.poolId);
+    console.log(p.kind, state.heldNanos, state.spentNanos);
+    if (!state.available || state.spentNanos === '0') process.exitCode = 1;
+  }
+  const background = async () => {
+    const r = await fetch(agent.url + '/included/v1/capacity', {
+      headers: { authorization: 'Bearer ' + benchToken },
+    });
+    return (await r.json()).resources[0].eligibleForBackgroundWork;
+  };
+  if (await background()) throw Error('background without surplus');
+  if (
+    !db.reconcile('review-a', {
+      org: 'testing',
+      lot: 'trial',
+      revision: 1,
+      observedAt: Date.now(),
+      remainingNanos: '4999997500',
+      paidDeltaNanos: '0',
+      externalNanos: '0',
+      proof: digest('synthetic cut'),
+    })
+  )
+    throw Error('reconcile');
+  const forecasts = await includedForecast({
+    poolId: 'review-a',
+    generation: 1,
+    finishGuardMs: 3600000,
+    observedMs: 86400000,
+    observedPriorityNanos: '100000000',
+    highNanos: '200000000',
+    operationalFloorNanos: '500000000',
+    committedNanos: '0',
+    expectedDemandNanos: '500000000',
+    eligibleBacklogNanos: '500000000',
+    serviceLimitNanos: '400000000',
+  });
+  if (
+    !db.schedule(forecasts.find((p) => p.poolId === 'review-a')?.backgroundWindow) ||
+    !(await background())
+  )
+    throw Error('missing adaptive capacity');
+  console.log('verified forecast, opening and protected floor');
+  const cut = await includedCostStatus();
+  if (
+    cut.length !== 2 ||
+    cut.some(
+      (p) =>
+        !p.matched ||
+        p.available !== (p.pool?.poolId === 'review-a') ||
+        p.pool?.reconciliation?.reconciled !== p.available,
+    )
+  )
+    throw Error('independent cuts');
+  const timings: number[][] = [[], []];
+  for (let n = 0; n < 48; n++)
+    for (const i of [n % 2, 1 - (n % 2)]) {
+      const start = performance.now();
+      const r = await fetch((i ? agent.url : direct) + '/included/v1/responses', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + (i ? benchToken : benchInternal),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(bench[n * 2 + i]),
+      });
+      if (!r.ok || !(await r.text()).includes('response.completed'))
+        throw Error('timing fixture failed');
+      if (n >= 8) timings[i].push(performance.now() - start);
+    }
+  for (const t of timings) {
+    t.sort((a, b) => a - b);
+    console.log('mock SSE median p95', t[19], t[37]);
+  }
+  if ((await includedCapacity()).some((p) => p.available)) throw Error('spent approval advertised');
+  const status = await includedCostStatus();
+  if (
+    status.length !== 2 ||
+    status.some(
+      (p) => !p.matched || p.available || p.pool?.reconciliation?.reconciled !== p.available,
+    )
+  )
+    throw Error('status mismatch');
+  console.log('matched', status.length, 'aliases', (await includedCapacity()).length);
+  const times = [[], []];
+  for (let n = 0; n < 220; n++)
+    for (const i of [n % 2, 1 - (n % 2)]) {
+      const start = performance.now();
+      const r = await fetch((i ? agent.url : direct) + '/included/v1/capacity', {
+        headers: { authorization: 'Bearer ' + (i ? token : internal) },
+      });
+      if (!r.ok) throw Error('bad status');
+      await r.json();
+      if (n >= 20) times[i].push(performance.now() - start);
+    }
+  for (const t of times) {
+    t.sort((a, b) => a - b);
+    console.log('median p95', t[99], t[189]);
+  }
+} finally {
+  db.close();
+  await app.close();
+  await agent.stop();
+}
