@@ -1,12 +1,9 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
-import {
-  FastifyAdapter,
-  NestFastifyApplication,
-} from '@nestjs/platform-fastify';
+import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { Logger } from 'nestjs-pino';
-import { AppModule } from './app.module';
+import { AppModule, privateProfile } from './app.module';
 import { GatewayExceptionFilter } from './exception.filter';
 import { ModelRegistryService } from '@sirius/model-registry';
 import { RoutingService } from '@sirius/routing';
@@ -27,7 +24,7 @@ async function bootstrap() {
   const config = app.get(ConfigService);
   const corsOrigin = config.get<string>('SIRIUS_CORS_ORIGIN', '*');
 
-  app.enableCors({ origin: corsOrigin });
+  if (!privateProfile) app.enableCors({ origin: corsOrigin });
 
   // Propagate X-Request-Id on responses
   const fastify = app.getHttpAdapter().getInstance();
@@ -39,11 +36,15 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   const port = config.get<number>('SIRIUS_PORT', 3000);
-  const host = config.get<string>('SIRIUS_HOST', '0.0.0.0');
+  const host = privateProfile ? '127.0.0.1' : config.get<string>('SIRIUS_HOST', '0.0.0.0');
 
   await app.listen(port, host);
 
   const logger = app.get(Logger);
+  if (privateProfile) {
+    logger.log(`Private Sirius Gateway listening on http://${host}:${port}`);
+    return;
+  }
   const modelRegistry = app.get(ModelRegistryService);
   const routingService = app.get(RoutingService);
   const providerRegistry = app.get(ProviderRegistry);

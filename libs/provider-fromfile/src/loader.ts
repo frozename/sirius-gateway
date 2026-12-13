@@ -28,12 +28,13 @@ export function resolveFilePath(env: NodeJS.ProcessEnv = process.env): string {
   return join(base, 'sirius-providers.yaml');
 }
 
-export function loadProvidersFile(
-  path: string = resolveFilePath(),
-): SiriusProviderFileEntry[] {
+export function readSiriusDocument(path: string): unknown {
+  return parseYaml(readFileSync(path, 'utf8'));
+}
+
+export function loadProvidersFile(path: string = resolveFilePath()): SiriusProviderFileEntry[] {
   if (!existsSync(path)) return [];
-  const raw = readFileSync(path, 'utf8');
-  const parsed = parseYaml(raw) as
+  const parsed = readSiriusDocument(path) as
     | { providers?: SiriusProviderFileEntry[] }
     | null
     | undefined;
@@ -43,7 +44,11 @@ export function loadProvidersFile(
       typeof p === 'object' &&
       p !== null &&
       typeof (p as SiriusProviderFileEntry).name === 'string' &&
-      typeof (p as SiriusProviderFileEntry).kind === 'string',
+      typeof (p as SiriusProviderFileEntry).kind === 'string' &&
+      !['poolId', 'generation', 'models', 'mode', 'schemaVersion'].some((k) =>
+        Object.hasOwn(p, k),
+      ) &&
+      !(typeof p.apiKeyRef === 'string' && p.apiKeyRef.trim().startsWith('$SIRIUS_INCLUDED_')),
   );
 }
 
@@ -58,6 +63,7 @@ export function resolveApiKeyRef(
 ): string {
   if (!apiKeyRef) return '';
   const trimmed = apiKeyRef.trim();
+  if (trimmed.startsWith('$SIRIUS_INCLUDED_')) return '';
   if (trimmed.startsWith('$')) {
     return (env[trimmed.slice(1)] ?? '').trim();
   }

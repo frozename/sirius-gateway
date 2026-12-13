@@ -1,0 +1,163 @@
+# Included inference pilot · 12 December 2026
+
+**Disabled by default.** One public, tool-free, pre-reviewed request per approval. This is an offline qualification branch. It does not configure accounts or certify paid-liability protections. No batch, prepaid, billed, automatic failover or background route is available. No new listener is needed.
+
+## Reproduce the joined test
+
+From the Sirius checkout with trusted built siblings and installed dependencies, set LLAMA, PEN and PI to the absolute checkout paths of llamactl, Penumbra and pi-acp. Use Bun 1.4.3. The fixture must use a disposable HOME. Only the three checkout arguments are passed from the calling environment besides PATH. The loopback preload restricts fetch, and the provider transport is replaced in-process.
+
+```sh
+d=$(mktemp -d)
+f=./docs/contracts/managed-inference/v1/offline
+env -i HOME="$d" PATH="$PATH" NODE_ENV=test SIRIUS_LOG_LEVEL=silent \
+  bun --no-install --no-env-file --preload "$f/loopback.ts" "$f/joined.ts" "$LLAMA" "$PEN" "$PI"
+```
+
+Keep the disposable directory private and discard after inspection. It contains only test profiles, synthetic prompts, random test credentials and a disposable ledger. The driver first captures the synthetic request per protocol against a local substitute. It then repeats both via real StdioAcpAdapter and Pi, llamactl startAgentServer, Sirius Nest/Fastify using createE2eApp and the native handler, with synthetic terminal SSE. Only standard text events are tested. The legacy provider registry is mocked. The joined harness uses the Pi model/settings templates and directly constructs adapter options. The separate Penumbra tests exercise seat rendering and cancellation.
+
+Observed on arm64 macOS, bases Sirius 7ff4c1d, llamactl bd565148, Penumbra 039c54c6f and Pi 88cedfdd, with worktree changes. Both returned APPROVED, two pools matched, six aliases loaded and both single-use permissions expired after consumption. Each mock settled 2,500 nanos and left zero held. A second synthetic consumer then exercises unique one-shot approvals on the same ledger. The harness asserts that no available alias remains after all approvals are spent.
+
+|Sequential operation|Direct Sirius median / p95 ms|Via llamactl median / p95 ms|
+|---|---:|---:|
+|Synthetic Responses SSE with SQLite intent and settlement|1.152 / 1.782|1.366 / 1.708|
+|Scoped capacity JSON|0.544 / 0.924|0.700 / 1.177|
+
+One run, alternating order, 8 warmups then 40 measured synthetic sends per route and 20 warmups then 200 reads per route. Includes body consumption. Both servers share a Bun process, using separate loopback sockets. A lower relayed p95 in a small sample is noise. No evidence here for production network latency, TLS, throughput, local worker regression or quality improvement. Keep the one local hop. Re-test separate processes under realistic parallel load before expanding. Synchronous reads and per-lot scans are appropriate only for this bounded trial.
+
+## Operator procedure for a later authorized pilot
+
+1. Verify isolated, exclusive grant organizations with actual deposits, usable balances, grant IDs, issuance, expiry and provider-confirmed no paid liability. Confirm exact regional prices, cache field semantics and model IDs independently. No API key or organization membership follows from a subscription alone. Use official API keys only through the protected Sirius environment. Disable any other account access or spend path. A human statement is trusted evidence, not an automatic provider balance check.
+2. Start with `disabled.yaml` via llamactl on an absolute shared local path. Configure `LLAMACTL_PROVIDERS_FILE` on Sirius. Use one Sirius authority, local durable storage, mode 0700 parent, umask 077, one absolute `SIRIUS_INCLUDED_DB` and a private absolute `SIRIUS_INCLUDED_POLICY`. Never share the database over a network filesystem or clone it for an active replica. All processes must point to the same file. Bind provider references only on Sirius, `SIRIUS_INCLUDED_O` and `SIRIUS_INCLUDED_A`. Admin projection uses its own `SIRIUS_INCLUDED_STATUS_TOKEN`. No real credentials belong in fixtures.
+3. Restrict Sirius reachability and expose only llamactl to clients. Use the llamactl managed-inference runbook. Review the actual isolated serialized request, including system text, tool declarations and paths. The body command hashes JSON.parse followed by removal of the optional UUID prompt_cache_key and JSON.stringify in parsed property order. No other content is ignored intentionally. Never approve private context. Example policy structure with invalid placeholders below. Limit one client to one alias and digest for the first trial.
+
+```json
+{"schemaVersion":1,"clients":[{"name":"trial","tokenHash":"<sha256 of private relay-to-Sirius token>","classification":"public","aliases":["openai-fast"],"limitNanos":"1000000000","maxOutput":1024,"approvals":[{"resource":"openai-fast","digest":"<body command result>"}],"allowFunctions":false}]}
+```
+
+4. With sending still off, prepare the approved strict inventory revision through change control. Advance all generations together. Run the following local entry point as the dedicated operator with the protected environment, from the repository root. It makes no HTTP calls.
+
+```sh
+admin=apps/sirius-api/src/included/admin.ts
+bun "$admin" body < reviewed-public-body.json
+bun "$admin" init
+bun "$admin" manifest
+bun "$admin" import < reviewed-statement.json
+bun "$admin" history review-a
+```
+
+Run init only on a new ledger. The statement schema is `grantSchema` in `libs/sirius-policy/src/credits/ledger.ts` excluding credentialHash, which the importer derives from the current provider binding. Required keys follow.
+
+- poolId, kind, org, lot, generation and monotonic revision identify the entitlement. Keep stable identifiers through refreshes. One active lot per provider, no overlap.
+- issuedAt, observedAt, expiresAt and evidenceUntil use Unix milliseconds. Maximum 24-hour evidence age, two-minute freshness guard, one-hour expiry guard. Renewal requires new evidence and no pending sends.
+- grantNanos, remainingNanos, externalNanos, marginNanos and limitNanos use unsigned decimal strings, one billion per USD. The limit is the trial ceiling. Require a positive additional margin. Local debits count against both the reported remaining balance and internal ceiling, deliberately conservative when reporting overlaps. No automatic release at expiry.
+- proof is the SHA-256 of retained restricted evidence. manifestHash is the reviewed manifest result binding inventory and policy. isolated, noPaidLiability, noPurchasedFunds, exclusive and pricesConfirmed must be true, autoRecharge false. Verify the selected credential belongs to that exact organization before import. Hashes cannot independently establish that fact.
+- A false result or nonzero exit requires investigation. Failed imports do not revoke earlier statements. **Suspend first** if prior evidence becomes unreliable. A refreshed statement does not clear suspension.
+
+5. Only when separately authorized, permit `SIRIUS_INCLUDED_ENABLE=1` for the intended process, verify matching status, then expose exactly one relay mapping. A single public Responses fixture with maximum 1,024 output tokens needs a 263,268,000 nano hold on the reviewed Luna tariff. Enforce a separate $1 ceiling. No automatic retries. Compare provider reports, ledger, output and zero paid delta before adding another approval. No public traffic until eligibility, live headers, rollback and logging redaction are checked. The request hash is unique per consumer across all lots, regardless of client retry key. A digest used once stays consumed.
+
+## Incident handling
+
+Run `bun "$admin" suspend review-a` before changing evidence or removing mappings. Verify refusal. Drain all in-flight clients. A transport failure, missing usage, validation failure, cancellation or process exit can leave a durable hold, which blocks the pool. Inspect history for the attempt ID, preserve evidence and compare independent final billing. A missing report is never proof of zero cost. For a suspended, drained pool only, `resolve review-a` takes stdin JSON with id, actualNanos and proof of final liability. A bound violation records the debit and stops the pool even when the command returns false. Inspect history before further action. Refresh the statement after stopping. `resume review-a` takes revision and proof on stdin and requires fresh evidence after the stop and no open attempts. Never clear holds by editing SQLite. Restrict the operator role and retain evidence separately. Preserve the database and its WAL using consistent backups. Disable the relay and runtime switch on rollback, then publish a higher disabled revision. Verify local inference independently.
+
+Outstanding gates include live settlement and model validation, provider statement reconciliation, administrative audit hardening, isolated deployment and restore testing, verified task receipts, scheduler integration and paired quality evaluation. The included pools are independent of existing signed-in agent quotas.
+
+## Reconcile a reporting cut
+
+Use `bun "$admin" reconcile review-a < statement-cut.json` with a finalized, drained provider reporting cut. Example **synthetic** input below. Supply the actual org, lot and current evidence revision. Record exact values in nanodollars. Do not round displayed cents into a claim of exact equality.
+
+```json
+{"org":"offline","lot":"fixture","revision":1,"observedAt":1797094000000,"remainingNanos":"1999997500","paidDeltaNanos":"0","externalNanos":"0","proof":"<sha256 of independent report>"}
+```
+
+A match requires the opening balance minus this lot's settled amounts, no open attempts or changed external debits, and zero paid delta since enrollment. A mismatch suspends the pool. No balance is topped up by reconciliation. A duplicate identical report does not count twice. Observe distinct final reporting windows. A lagging or low-precision provider UI cannot certify this test. Retain the underlying evidence outside the repository. This command compares operator-supplied evidence and cannot verify its origin.
+
+## Mini release rehearsal
+
+Use `LLAMA`, `PEN` as above, and set `OUT` to a new absolute path. Run `sh docs/contracts/managed-inference/v1/offline/mini/package.sh` on arm64 macOS with Bun 1.4.3. The isolated test package includes the existing adapter's relative operator-paths dependency and native tokenizer. Production build mode avoids a development logger worker path tied to the build host. Check `shasum -a 256 -c SHA256SUMS` inside a private disposable copy on the target. From that directory run with absolute variables for the trusted Bun, existing resident gateway bundle and installed pi-fleet root containing bridge and runtime.
+
+```sh
+env -i HOME="$PWD" PATH=/usr/bin:/bin "$BUN" --no-install --no-env-file --preload ./loopback.ts rehearse.ts "$GATEWAY" "$PI_FLEET"
+```
+
+The exact gateway digest is required before making a **copy** with the included route inserted before the /v1 guard. The harness never replaces the installed file. It uses throwaway ports, an empty worker map and a missing test kubeconfig. No worker is asked to switch. The test provider preload intercepts outbound fetch in the test Sirius process, with synthetic credentials only. Never load the test preload or test profiles in production. These are rehearsal artifacts. The harness exercises both protocols, exact settlement, reconciliation, exhausted permissions, failure isolation and restart of the original bundle on the disposable port. It leaves files private for inspection. Verify the independently running gateway's health before and after.
+
+Production needs an independently installed runtime directory with only the intended artifacts, protected configuration, account evidence, service supervision and reviewed change window. The candidate's local fallback is inherited from the installed bundle unchanged. Do not regenerate the live wrapper from old benchmark sources as they can name a different fallback port. Never install this patch over a different digest.
+
+## Optional background capacity
+
+Use a separate approved client with `"background": true`. A client cannot request a different class over HTTP. This changes the policy hash, so provision it in the reviewed manifest. The dedicated identity has zero eligible requests by default. After matching the current statement via reconcile, review and submit the exact `backgroundWindow` object from the llamactl forecast to `bun "$admin" window < reviewed-window.json`. The opening amount must still match under the ledger write lock. All consumers draw from the same pool. Each send rechecks elapsed time, revision, quota and the protected floor. A new statement invalidates the window. Disabled or missing forecasts allow no additional background sends after the existing short window expires. Suspend the pool for immediate revocation. The admin feed reports aggregate availability, while clients must poll scoped capacity and honor its shared group. Automatic queue dispatch remains disabled.
+
+The local joined test uses an isolated timing identity to verify initial refusal, reconciliation, forecast publication, atomic opening, synthetic sends and exhausted approvals. The mini rehearsal separately verifies basic delivery using the installed Pi runtime.
+
+## Ledger monitoring, backup and recovery
+
+Run `bun "$admin" audit review-a` and repeat for review-b. This local read reports ledger state, statement revision, held and settled amounts, remaining authorization, evidence and expiry deadlines, open attempts, last comparable report and its paid delta. A missing paid report is null. The reconciled flag goes false on later intents, settlements, statements and stops. Check the actual scoped route separately. A financially ready pool can still have no eligible principal, alias or unused approval. Alert immediately on paid delta, unexplained variance, unresolved holds past the transport timeout, missing archives or an unexpected suspension. Alert before the evidence or expiry guard. Avoid forwarding history, request digests or financial reports to consumer logs.
+
+Use absolute paths under owner-only directories. The database name and all its SQLite sidecar names must be unused at the destination.
+
+```sh
+umask 077
+bun "$admin" backup "$ARCHIVE" > "$RECEIPT"
+SIRIUS_INCLUDED_DB="$NEW_DB" bun "$admin" restore "$ARCHIVE" < "$RECEIPT"
+SIRIUS_INCLUDED_DB="$NEW_DB" bun "$admin" audit review-a
+```
+
+Use a new receipt path each time and retain the verified SHA-256 separately in trusted storage. Backup uses SQLite VACUUM INTO to include committed WAL data in one consistent snapshot. The archive stores all pools suspended under a non-serving schema version. Restore validates the digest, integrity and foreign keys and publishes to a new filename without replacement. It preserves open attempts and consumed IDs and appends a stop record to each pool. A checksum establishes integrity only relative to the supplied receipt.
+
+For a real recovery, first fence every old writer and provider connection, drain or classify outstanding requests, and retain original database files for audit. Never operate two active copies. Verify every account and report since the backup cut including later requests, refunds and holds. An archive cannot recreate post-cut attempts. If any are missing, keep the replacement stopped until the exact history is recovered or the liability independently resolved and affected authorizations retired. Rotate all previously approved bodies and identities affected by the gap. A refreshed grant does not imply that older traffic was free. Every resume after any stop now requires a newer statement observed no earlier than the stop, a successful subsequent reconciliation of that revision, no open attempts and a separate resumption proof. Restore and monitor each pool independently. Never copy a live SQLite main file in isolation.
+
+## Private listener profile
+
+Set `SIRIUS_PROFILE=included-loopback` in the service environment at process start. Only `/health` and the four included routes are registered. Legacy providers, startup model discovery, CORS, Nest dotenv loading and the normal inference catalog stay out of this profile. The server forces IPv4 loopback. Specify an unused `SIRIUS_PORT` explicitly. The default profile retains existing behavior. A private profile health result shows the process switch, not a grant entitlement. Inspect the scoped capacity and ledger separately.
+
+Run with a clean environment, a dedicated private working directory and `bun --no-install --no-env-file`. Pin the runtime and verify the release digest. Keep `SIRIUS_INCLUDED_ENABLE=0` at commissioning. Verify the launch supervisor owns the loopback socket, health reports `admissionEnabled=false`, both included status and capacity return HTTP 503 and `/v1/models` returns 404. Review logs for unexpected activity. Install only production bundles, no test preloads. Provision future credentials separately through protected service-only supply. Never place keys in a service definition. Stop and unload only this service on rollback, disable automatic loading, and preserve the state directory. Verify the existing fleet listener independently.
+
+The mini harness builds the Penumbra adapter registry, AgentChat schema and full worker configuration schema. It renders the same seat, launch command, profile and settings intended for the worker with a synthetic token, empty working directory, explicit split SDK path, loopback test origin and test-only preload. It invokes the standard adapter factory twice per protocol for capture and replay. This verifies the runner configuration. The live worker's claim, prompt enrichment, permission handling and acceptance record remain separate gates.
+
+### Included-first Anthropic accounts with a separate prepaid balance
+
+For an isolated, provider-confirmed no-new-liability account with an older prepaid balance, set `noPurchasedFunds` to false and include the exact positive `excludedPrepaidNanos` in both the statement and every reconciliation. The balance is excluded from grant size, limit and availability. A mismatch at reconciliation stops the pool. A refresh of the same lot cannot change the excluded amount. Omit this field for pure grants and retain `noPurchasedFunds: true`. OpenAI cannot use the exception. The importer still requires auto-recharge off, exclusive access, confirmed pricing and no paid liability.
+
+Require a reviewed eligible API body, a completion guard and a conservative ceiling inside the actual included balance and the remaining calendar-month limit. Exclusion alone cannot control the provider's billing order. Do not use the excluded funds to replenish a grant. A later purchase, debit or change to the linked account requires investigation. Suspend, reconcile and archive before downgrading. Older binaries cannot parse the new statement, so roll back to disabled admission with the durable ledger preserved.
+
+### Scheduled supervision
+
+Bundle the admin entrypoint as in offline/mini/package.sh. Place the verified admin.js beside supervise.ts under a private supervision directory adjacent to state. Supply SIRIUS_INCLUDED_DB and SIRIUS_SUPERVISOR_DIGEST (the pinned SHA-256 of admin.js). Pass pool IDs as positional arguments. Run under Bun with --no-install --no-env-file, a private HOME and no inherited credentials. The mini profile uses StartInterval 60 with RunAtLoad and no KeepAlive. It checks local health on 7947 and private Sirius health on 17967. It neither sends prompts nor reads keys.
+
+The new admin command supervise takes one pool ID. Unlike audit it may suspend a pool. A single immediate transaction checks unconfirmed intents at least 120 seconds old and suspends the pool without releasing liability. Repeated checks do not repeat the stop. Later settlement cannot resume a stopped pool. The command never refreshes grant evidence. Atomic state/supervision.json is derived telemetry valid for three minutes. Treat missing, stale or malformed results as unknown. Exit 2 indicates an alert such as unreconciled usage or unreachable health. A missing paid amount is unknown. A healthy listener does not imply eligible capacity. To remove the timer unload only dev.sirius.included-supervision and retire its LaunchAgent plist. Keep the database and suspended state.
+
+### One explicitly authorized public review
+
+An operator suspension leaves ordinary traffic closed. The separate local admin command authorize-review takes a pool and a strict JSON receipt on stdin with revision, manifestHash, consumer, model, key (the approved normalized request digest), proof (distinct approval digest), ceiling (nano-USD string) and until (epoch milliseconds). Only use after separate explicit authorization of the exact body, model, consumer and ceiling. It does not reconcile previous transactions. No consumer can issue it.
+
+A review requires fresh evidence, an operator stop, no financial stop or variance in history, no outstanding attempt, sufficient remaining authorization including all prior debits, and a validity window of at most 15 minutes. A review reservation still goes through the ordinary manifest, pricing, identity, input, allowance and quota gates. The permit must be the last pool event. A committed intent consumes it atomically. Any intervening event invalidates it. A new stop revokes it. Shared capacity stays unavailable. Never automatically issue another permit or turn these receipts into a standing release process.
+
+### Operator and scheduler reads
+
+Upgrade the llamactl status reader before enabling the extended Sirius response. Older strict readers will treat unfamiliar fields as unavailable. The authenticated status projection includes a reconciliation object for registered pools. Its expectedRemainingNanos is derived from the first statement for the current lot less all settled debits. An open attempt, missing opening or negative result gives null. The latest reportedPaidNanos can describe a previous cut. Only reconciled=true binds it to the current statement and all subsequently settled activity. Never copy the estimate into an operator proof.
+
+The scoped capacity endpoint exposes no ledger amounts. Once spending is positive it withholds new advertisements until an independent cut covers that spending. The original explicitly approved body, rate, principal, deadline and transactional reservation checks remain authoritative for execution. Discovery provides no authority to run a task. The three-project loopback fixture checks independent disappearance of the two model aliases at the next Penumbra probe TTL and cover for the protected background window.
+
+## Conservative grant-only dispatch
+
+The separately authorized CONSERVATIVE_INCLUDED_ONLY mode permits single-turn project-source clients. Each has exactly one alias, an explicit nonempty projects allowlist, no function calls or background execution and an empty approvals array. Public clients still require exact body digests. Bind the credential to the trusted local caller. The caller supplies the project from the verified dispatch context. No externally supplied cache namespace, caller system context or project label is forwarded. The request digest covers the project and normalized payload. Identical payloads on the same seat are rejected even in a fresh conversation.
+
+Import a verified statement with the existing admin entrypoint. The deployment must explicitly authorize the manifest and statement revision using authorize-conservative with the pool ID and a proof digest. The margin must cover the greater of USD 5 and ten percent of the whole grant plus one cent. Prior local debits remain deducted. A stop, a variance, an unconfirmed attempt, an expired statement or a changed manifest prevents use. A successful reservation precedes transport. Partial, missing or ambiguous usage leaves a durable hold. Local settlement alone leaves the provider paid delta unknown.
+
+For subsequent observations on the same lot, refresh-conservative accepts a protected JSON record on stdin, referencing the current revision and manifestHash. Supply the unchanged org and lot, observedAt in UTC milliseconds, remainingNanos as a decimal string, explicit autoRecharge false, exclusive true, pricesConfirmed true and proof as the digest of the new observation. Include excludedPrepaidNanos when applicable. Require a fresh observation after the last settlement. Never resubmit a previous observation with a newer timestamp. The updated revision has an evidence window of at most 24 hours from observation. The existing completion guard still applies. This does not renew an expired grant or reconcile an exact invoice.
+
+Check real provider balances and funding controls separately. No automated access to a consumer browser session is required or permitted by the service. Stop at a reporting gap. A paid route is never selected by this module.
+
+### Organization cost reports
+
+Run the cost-poll.mjs companion under Bun with --no-install and --no-env-file from a private release directory two levels below the service root. Bundle apps/sirius-api/src/included/cost-poll.ts as cost-poll.js and the existing llamactl core config/secret.ts resolver as secret-ref.js with --target=bun. Pin their digests. Schedule every 900 seconds using launchd, with HOME set to the service user's home and PATH limited to /usr/bin and /bin. Use a dedicated process with no inference credentials. Configure separate generic password items in the service user's login keychain, account sirius-billing, services sirius-billing-openai and sirius-billing-anthropic. Never supply keys as command arguments. Only use organization reporting credentials for the intended dedicated organizations.
+
+The process uses GET on the fixed [OpenAI Costs](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) and [Claude Analytics Cost](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api) endpoints. It compares whole-organization costs to the local lot's send times, from a UTC midnight issuance up to the last whole hour for at most 31 days. OpenAI numeric USD is decoded from decimal source. Claude decimal cents are pre-credit and may lag by a day. The two reports are independent. Partial pages, unsupported windows, invalid currency and ambiguous data cannot generate a successful comparison. A dedicated reporting identity must be mapped to exactly one pool per provider. The service cannot verify this identity from an aggregate alone.
+
+The ledger connection is read-only. Snapshot state/costs.json is replaced atomically. Exit 2 means inspection needed including missing credentials or a timing difference. Exit 1 means the collector could not write a valid report. The reader rejects snapshots over 30 minutes old. Even aligned rows have null grant balance and paid attribution. Investigate differences against the provider before correcting the ledger. Never use this report to renew a grant, extend freshness, clear holds, or infer zero liability.
+
+## Scoped prompt reuse
+
+When a project-source client supplies a validated scoped context v1 handoff, the two qualified fast profiles can reuse earlier inspection records. Responses uses explicit short-lived breakpoints and Messages uses ephemeral blocks. Turn controls and new source on a final or fully read review turn have no write marker. The gateway still reserves the full miss and write bound. Use the observed token classes for settlement. Account for reasoning within output once. Longer retention, warming traffic and changes to funding eligibility are outside this feature.
+
+Enable the gateway before opting in the consumer. During rollback, remove the consumer opt-in first. No ledger reset is required.
