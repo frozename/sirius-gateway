@@ -1,6 +1,7 @@
 import type { UnifiedStreamEvent } from '@sirius/core';
 import type { OllamaChatChunk } from './ollama.types.js';
 import { mapOllamaFinishReason } from './ollama.mapper.js';
+import { createOllamaToolMapper } from './ollama-tool-calls.js';
 
 /**
  * Parse an Ollama NDJSON stream into a sequence of UnifiedStreamEvents.
@@ -23,7 +24,8 @@ export async function* parseOllamaStream(
   const decoder = new TextDecoder();
   let buffer = '';
   let seenToolCalls = false;
-  const toolCallIds = new Map<number, string>();
+  // Ollama sends whole calls. Their index must keep advancing across NDJSON records.
+  const mapToolCall = createOllamaToolMapper(crypto.randomUUID());
 
   try {
     while (true) {
@@ -35,7 +37,7 @@ export async function* parseOllamaStream(
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        const events = processLine(line, seenToolCalls, toolCallIds);
+        const events = processLine(line, seenToolCalls, mapToolCall);
         for (const event of events) {
           if (event.type === 'tool_call_delta') seenToolCalls = true;
           yield event;
@@ -45,7 +47,7 @@ export async function* parseOllamaStream(
 
     // Process any remaining data in the buffer
     if (buffer.trim()) {
-      const events = processLine(buffer, seenToolCalls, toolCallIds);
+      const events = processLine(buffer, seenToolCalls, mapToolCall);
       for (const event of events) {
         yield event;
       }
@@ -58,7 +60,7 @@ export async function* parseOllamaStream(
 function* processLine(
   line: string,
   seenToolCalls: boolean,
-  toolCallIds: Map<number, string>,
+  mapToolCall: ReturnType<typeof createOllamaToolMapper>,
 ): Iterable<UnifiedStreamEvent> {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -77,22 +79,8 @@ function* processLine(
 
   // Tool call deltas
   if (chunk.message?.tool_calls) {
-    for (let i = 0; i < chunk.message.tool_calls.length; i++) {
-      const tc = chunk.message.tool_calls[i]!;
-
-      let id = toolCallIds.get(i);
-      if (!id) {
-        id = `tc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        toolCallIds.set(i, id);
-      }
-
-      yield {
-        type: 'tool_call_delta',
-        index: i,
-        id,
-        name: tc.function.name,
-        argumentsDelta: JSON.stringify(tc.function.arguments),
-      };
+    for (const call of chunk.message.tool_calls) {
+      yield mapToolCall(call.function);
     }
   }
 
