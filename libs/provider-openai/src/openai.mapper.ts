@@ -17,6 +17,7 @@ import type {
   OpenAiEmbeddingResponse,
   OpenAiMessage,
 } from './openai.types.js';
+import { orderEmbeddings } from './embedding-order.js';
 
 // ── Unified -> OpenAI ───────────────────────────────────────────────
 
@@ -183,7 +184,7 @@ export function fromOpenAiEmbeddingResponse(
     id: `emb-${Date.now()}`,
     model: raw.model,
     provider,
-    embeddings: raw.data.map((d) => d.embedding),
+    embeddings: orderEmbeddings(raw.data),
     usage: {
       inputTokens: raw.usage?.prompt_tokens ?? 0,
       outputTokens: 0,
