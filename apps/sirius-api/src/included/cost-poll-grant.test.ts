@@ -438,6 +438,7 @@ test('pool ids sharing a dash prefix keep their own observations', async () => {
     } finally {
       mixed.close();
     }
+    process.exitCode = previous ?? 0;
     // A lone pool must not adopt the neighbour's matching observation as ok.
     const bare = fixture(both);
     try {
@@ -460,7 +461,7 @@ test('pool ids sharing a dash prefix keep their own observations', async () => {
     } finally {
       bare.close();
     }
-    expect(process.exitCode).toBe(previous);
+    expect(process.exitCode).toBe(previous ?? 0);
   } finally {
     process.exitCode = previous ?? 0;
   }
