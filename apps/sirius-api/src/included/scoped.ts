@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 const cache = z
-  .strictObject({ type: z.literal('ephemeral'), ttl: z.literal('5m').optional() })
+  .strictObject({
+    type: z.literal('ephemeral'),
+    ttl: z.literal('5m').optional(),
+  })
   .optional();
 const block = (type: 'input_text' | 'text') =>
   z.strictObject({
@@ -11,7 +14,11 @@ const block = (type: 'input_text' | 'text') =>
   });
 const user = (type: 'input_text' | 'text') =>
   z.strictObject({ role: z.literal('user'), content: z.tuple([block(type)]) });
-const common = { model: z.string(), project: z.string(), stream: z.literal(true) };
+const common = {
+  model: z.string(),
+  project: z.string(),
+  stream: z.literal(true),
+};
 const openai = z.strictObject({
   ...common,
   store: z.literal(false),
@@ -31,12 +38,21 @@ const anthropic = z.strictObject({
 const SECRET =
   /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
 
+// Policy refusals (wrong project, secret-shaped material) stay 403; every
+// other agenticBody failure is a shape the upstream would 400 and maps to
+// 422 so the caller can tell "not yours to send" from "cannot be served".
+export class UnapprovedContext extends Error {
+  constructor() {
+    super('unapproved context');
+  }
+}
+
 // These seats consume only the explicit handoff. Pi's system context may
 // contain checkout paths and automatically loaded repository instructions.
 export function scopedBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
   const body = route === 'responses' ? openai.parse(raw) : anthropic.parse(raw);
   const text = ('input' in body ? body.input[1] : body.messages[0]).content[0].text;
-  if (!projects.includes(body.project) || SECRET.test(text)) throw Error('unapproved context');
+  if (!projects.includes(body.project) || SECRET.test(text)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Return the requested result as text. No tool access. Never claim to have executed tests or edited files.';
   const { project, ...wire } = body;
@@ -51,8 +67,47 @@ const toolText = (type: 'input_text' | 'output_text') =>
 // constrained to the grammar its provider documents and everything else is
 // refused, so a schema-valid body does not earn a post-reservation 400 (a
 // durable hold on the pool). Residual risk, stated truthfully: provider
-// semantics this schema does not encode (for example an invalid JSON Schema
-// node below the root) can still 400 upstream after admission.
+// semantics this schema does not encode (for example a required property
+// absent from properties) can still 400 upstream after admission.
+const JSON_SCHEMA_TYPES = new Set([
+  'object',
+  'array',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'null',
+]);
+// A hand-written structural check for the tool schema objects both providers
+// type as a free-form JSON Schema. Keyword vocabulary is not constrained;
+// each keyword that is checked is checked everywhere it can appear.
+function validSchema(node: unknown, depth = 0): boolean {
+  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) return false;
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  const s = node as Record<string, unknown>;
+  if ('type' in s) {
+    const t = s.type;
+    const ok =
+      typeof t === 'string'
+        ? JSON_SCHEMA_TYPES.has(t)
+        : Array.isArray(t) &&
+          t.length > 0 &&
+          t.every((v) => typeof v === 'string' && JSON_SCHEMA_TYPES.has(v));
+    if (!ok) return false;
+  }
+  if ('properties' in s) {
+    const p = s.properties;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+    if (!Object.values(p).every((v) => validSchema(v, depth + 1))) return false;
+  }
+  if (
+    'required' in s &&
+    (!Array.isArray(s.required) || !s.required.every((v) => typeof v === 'string'))
+  )
+    return false;
+  if ('items' in s && !validSchema(s.items, depth + 1)) return false;
+  return true;
+}
 const token = '[A-Za-z0-9_-]';
 // Anthropic documents custom tool names as 1-128 characters of letters,
 // digits, underscores and hyphens (SDK tool documentation).
@@ -105,7 +160,12 @@ const aBlock = z.discriminatedUnion('type', [
     content: z.union([
       z.string().max(96000),
       z
-        .array(z.strictObject({ type: z.literal('text'), text: z.string().max(96000) }))
+        .array(
+          z.strictObject({
+            type: z.literal('text'),
+            text: z.string().max(96000),
+          }),
+        )
         .min(1)
         .max(32),
     ]),
@@ -152,18 +212,46 @@ const anthropicAgentic = z
     for (const tool of body.tools ?? []) {
       if (names.has(tool.name)) ctx.addIssue({ code: 'custom', message: 'duplicate tool' });
       else names.add(tool.name);
+      if (!validSchema(tool.input_schema))
+        ctx.addIssue({ code: 'custom', message: 'invalid tool schema' });
     }
+    // Anthropic caps a request at four cache breakpoints across system, tools
+    // and message blocks; the optional field on each block makes the count
+    // exact. Blocks using tools are only admissible against a non-empty
+    // declared set, and a tool_choice is refused outright by the field schema
+    // unless it is auto or none.
+    let breakpoints = body.system.filter((b) => b.cache_control).length;
+    for (const tool of body.tools ?? []) if (tool.cache_control) breakpoints++;
+    if (
+      (body.tool_choice !== undefined ||
+        list.some((m) => m.content.some((b) => b.type !== 'text'))) &&
+      names.size === 0
+    )
+      ctx.addIssue({ code: 'custom', message: 'tools required' });
+    // Anthropic rejects empty or whitespace-only text anywhere, including a
+    // tool_result's content in either form.
+    const blank = (s: string) => s.trim().length === 0;
+    if (body.system.some((b) => blank(b.text)))
+      ctx.addIssue({ code: 'custom', message: 'blank text' });
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
+        if (b.cache_control) breakpoints++;
+        if (b.type === 'text' && blank(b.text))
+          ctx.addIssue({ code: 'custom', message: 'blank text' });
         if (b.type === 'tool_use') {
+          if (!names.has(b.name)) ctx.addIssue({ code: 'custom', message: 'undeclared call' });
           if (ids.has(b.id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
           else ids.add(b.id);
         }
         if (b.type === 'tool_result') {
+          if (
+            typeof b.content === 'string' ? blank(b.content) : b.content.some((c) => blank(c.text))
+          )
+            ctx.addIssue({ code: 'custom', message: 'blank text' });
           if (resultIds.has(b.tool_use_id))
             ctx.addIssue({ code: 'custom', message: 'duplicate result' });
           else resultIds.add(b.tool_use_id);
@@ -176,11 +264,16 @@ const anthropicAgentic = z
         // tool_result blocks: any text block ahead of a result is refused
         // (Pi never emits that shape).
         const firstText = msg.content.findIndex((b) => b.type === 'text');
-        if (firstText !== -1 && msg.content.some((b, j) => b.type === 'tool_result' && j > firstText))
+        if (
+          firstText !== -1 &&
+          msg.content.some((b, j) => b.type === 'tool_result' && j > firstText)
+        )
           ctx.addIssue({ code: 'custom', message: 'result order' });
       }
-      const calls = msg.role === 'assistant' ? msg.content.filter((b) => b.type === 'tool_use') : [];
-      const results = msg.role === 'user' ? msg.content.filter((b) => b.type === 'tool_result') : [];
+      const calls =
+        msg.role === 'assistant' ? msg.content.filter((b) => b.type === 'tool_use') : [];
+      const results =
+        msg.role === 'user' ? msg.content.filter((b) => b.type === 'tool_result') : [];
       if (
         msg.content.some(
           (b) =>
@@ -210,6 +303,7 @@ const anthropicAgentic = z
           ctx.addIssue({ code: 'custom', message: 'orphan result' });
       }
     }
+    if (breakpoints > 4) ctx.addIssue({ code: 'custom', message: 'cache breakpoint limit' });
   });
 const oItem = z.union([
   z.strictObject({
@@ -257,7 +351,10 @@ const openaiAgentic = z
     input: z
       .array(
         z.union([
-          z.strictObject({ role: z.literal('system'), content: z.string().min(1).max(96000) }),
+          z.strictObject({
+            role: z.literal('system'),
+            content: z.string().min(1).max(96000),
+          }),
           oItem,
         ]),
       )
@@ -270,8 +367,9 @@ const openaiAgentic = z
           name: openaiToken,
           description: z.string().max(8192).optional(),
           // Pi and the captured fixtures always send an object-rooted schema;
-          // anything else is refused instead of forwarded.
-          parameters: z.object({ type: z.literal('object') }).passthrough().optional(),
+          // anything else is refused instead of forwarded, including a
+          // function tool with no parameters object at all.
+          parameters: z.object({ type: z.literal('object') }).passthrough(),
         }),
       )
       .min(1)
@@ -281,7 +379,12 @@ const openaiAgentic = z
   })
   .superRefine((body, ctx) => {
     const first = body.input[0];
-    if (!first || !('role' in first) || first.role !== 'system' || typeof first.content !== 'string')
+    if (
+      !first ||
+      !('role' in first) ||
+      first.role !== 'system' ||
+      typeof first.content !== 'string'
+    )
       ctx.addIssue({ code: 'custom', message: 'leading system item' });
     // Symmetric with the messages route: a transcript must carry a user turn.
     if (!body.input.some((item) => 'role' in item && item.role === 'user'))
@@ -292,7 +395,21 @@ const openaiAgentic = z
     for (const tool of body.tools ?? []) {
       if (names.has(tool.name)) ctx.addIssue({ code: 'custom', message: 'duplicate tool' });
       else names.add(tool.name);
+      if (!validSchema(tool.parameters))
+        ctx.addIssue({ code: 'custom', message: 'invalid tool schema' });
     }
+    // Symmetric with the messages route: function items and tool_choice are
+    // only admissible against a non-empty declared tool set.
+    if (
+      (body.tool_choice !== undefined ||
+        body.input.some(
+          (item) =>
+            'type' in item &&
+            (item.type === 'function_call' || item.type === 'function_call_output'),
+        )) &&
+      names.size === 0
+    )
+      ctx.addIssue({ code: 'custom', message: 'tools required' });
     // One uniqueness set across all item kinds, not per kind.
     const itemIds = new Set<string>();
     for (const [i, item] of body.input.entries()) {
@@ -300,6 +417,7 @@ const openaiAgentic = z
         ctx.addIssue({ code: 'custom', message: 'extra system item' });
       if (!('type' in item)) continue;
       if (item.type === 'function_call') {
+        if (!names.has(item.name)) ctx.addIssue({ code: 'custom', message: 'undeclared call' });
         // Exactly one call and one output per call_id. (Set.add returns the
         // set, so dedupe with has/add.)
         if (seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
@@ -332,7 +450,7 @@ const openaiAgentic = z
 const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
 function leaked(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return SECRET.test(value);
-  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw Error('unapproved context');
+  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
   if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1));
   if (value !== null && typeof value === 'object')
     // Keys are strings, so the container bound does not apply to them.
@@ -345,7 +463,7 @@ function leaked(value: unknown, depth = 0): boolean {
 export const WIRE_CAP_BYTES = 786432;
 export function agenticBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
   const body = route === 'responses' ? openaiAgentic.parse(raw) : anthropicAgentic.parse(raw);
-  if (!projects.includes(body.project)) throw Error('unapproved context');
+  if (!projects.includes(body.project)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
   const { project, ...wire } = body;
@@ -353,18 +471,46 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   else wire.system[0].text = system;
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so the decoded argument values are scanned too. The
-  // schema already guarantees these parse as objects.
+  // schema already guarantees these parse as objects. A credential can also
+  // be split across adjacent text blocks of one message or tool_result, so
+  // each maximal run of consecutive text blocks is scanned as a single
+  // string too — the per-string scan in leaked() alone would miss it.
   const decoded: unknown[] = [];
+  const joined: string[] = [];
   if ('input' in wire)
-    for (const item of wire.input)
-      if ('type' in item && item.type === 'function_call')
-        decoded.push(JSON.parse(item.arguments));
+    for (const item of wire.input) {
+      if ('type' in item && item.type === 'function_call') decoded.push(JSON.parse(item.arguments));
+      if (!('type' in item) && Array.isArray(item.content))
+        joined.push(item.content.map((b) => b.text).join(''));
+      else if ('type' in item && item.type === 'message')
+        joined.push(item.content.map((b) => b.text).join(''));
+      else if ('type' in item && item.type === 'function_call_output' && Array.isArray(item.output))
+        joined.push(item.output.map((b) => b.text).join(''));
+    }
+  else
+    for (const msg of wire.messages) {
+      let run = '';
+      for (const b of msg.content) {
+        if (b.type === 'text') {
+          run += b.text;
+          continue;
+        }
+        if (run) {
+          joined.push(run);
+          run = '';
+        }
+        if (b.type === 'tool_result' && Array.isArray(b.content))
+          joined.push(b.content.map((c) => c.text).join(''));
+      }
+      if (run) joined.push(run);
+    }
   if (
     Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES ||
     leaked(wire) ||
-    decoded.some((v) => leaked(v))
+    decoded.some((v) => leaked(v)) ||
+    joined.some((v) => SECRET.test(v))
   )
-    throw Error('unapproved context');
+    throw new UnapprovedContext();
   return { project, wire };
 }
 

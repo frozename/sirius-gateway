@@ -17,7 +17,11 @@ for (const route of ['responses', 'messages'] as const) {
             max_output_tokens: 4096,
             input: [{ role: 'system', content: ambient }, user],
           }
-        : { max_tokens: 4096, messages: [user], system: [{ type: 'text', text: ambient }] }),
+        : {
+            max_tokens: 4096,
+            messages: [user],
+            system: [{ type: 'text', text: ambient }],
+          }),
     };
     const run = (raw: unknown) => scopedBody(route, raw, ['approved']);
     const wire = JSON.stringify(run(body).wire);
@@ -43,7 +47,10 @@ for (const route of ['responses', 'messages'] as const) {
       allowFunctions: true,
       maxOutput: 4096,
     } as Client;
-    expect(JSON.parse(prepare(model, wire, client).wire)).toEqual({ ...wire, model });
+    expect(JSON.parse(prepare(model, wire, client).wire)).toEqual({
+      ...wire,
+      model,
+    });
     expect(() => prepare(model, wire, { ...client, maxOutput: 16 })).toThrow();
     expect(() => prepare(model, wire, { ...client, allowFunctions: false })).toThrow();
   });
@@ -83,7 +90,13 @@ for (const route of ['responses', 'messages'] as const) {
         : {
             ...shared,
             max_tokens: 300,
-            system: [{ type: 'text', text: 'ambient', cache_control: { type: 'ephemeral' } }],
+            system: [
+              {
+                type: 'text',
+                text: 'ambient',
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
             messages: [u],
           };
       const a = scopedBody(route, body, ['demo']);
@@ -103,7 +116,11 @@ for (const route of ['responses', 'messages'] as const) {
     expect(third.blocks[0]).toEqual(second.blocks[0]);
     expect(third.blocks[0].text).toBe(prev);
     expect(third.blocks.slice(1).every((b: Record<string, unknown>) => !(mark in b))).toBe(true);
-    if (o) expect(second.wire.prompt_cache_options).toEqual({ mode: 'explicit', ttl: '30m' });
+    if (o)
+      expect(second.wire.prompt_cache_options).toEqual({
+        mode: 'explicit',
+        ttl: '30m',
+      });
     else expect(third.wire.system[0].cache_control).toBeUndefined();
     expect(JSON.stringify(send(prev + last + 'finish').wire)).not.toContain(mark);
     const complete = '\n[All files read]\n';
@@ -162,20 +179,23 @@ const turn = (route: string, n: number) =>
   Bun.file(resolve(fixtures, `agentic-${route}-turn${n}.json`)).json() as Promise<Fixture>;
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic seat accepts a captured three-turn tool loop, gateway-prefixed', async () => {
-    for (const n of [1, 2, 3]) {
-      const { project, wire } = agenticBody(route, await turn(route, n), ['approved-project']);
-      expect(project).toBe('approved-project');
-      const serialized = JSON.stringify(wire);
-      expect(serialized).not.toContain('approved-project');
-      expect(serialized).not.toContain('coding assistant running inside pi');
-      expect(serialized).not.toContain('<cwd>');
-      expect(serialized).toContain('explicit engineering task');
-      expect(serialized).toContain('Client-side function tools');
-      expect(wire.tools).toHaveLength(3);
-      expect(wire.stream).toBe(true);
-    }
-  });
+  test(
+    route + ' agentic seat accepts a captured three-turn tool loop, gateway-prefixed',
+    async () => {
+      for (const n of [1, 2, 3]) {
+        const { project, wire } = agenticBody(route, await turn(route, n), ['approved-project']);
+        expect(project).toBe('approved-project');
+        const serialized = JSON.stringify(wire);
+        expect(serialized).not.toContain('approved-project');
+        expect(serialized).not.toContain('coding assistant running inside pi');
+        expect(serialized).not.toContain('<cwd>');
+        expect(serialized).toContain('explicit engineering task');
+        expect(serialized).toContain('Client-side function tools');
+        expect(wire.tools).toHaveLength(3);
+        expect(wire.stream).toBe(true);
+      }
+    },
+  );
 }
 
 test('captured deployed-client traffic trips no refusal and exercises every accepted extension', async () => {
@@ -264,89 +284,115 @@ test('captured deployed-client traffic trips no refusal and exercises every acce
 });
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic seat still refuses hosted tools, secrets, oversize and drift', async () => {
-    const o = route === 'responses';
-    const t1 = await turn(route, 1);
-    const t2 = await turn(route, 2);
-    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    const last = <T,>(v: T[]): T => v[v.length - 1]!;
-    expect(() => run({ ...t1, project: 'other' })).toThrow();
-    expect(() => run({ ...t1, stream: false })).toThrow();
-    expect(() => run({ ...t1, tool_choice: 'required' })).toThrow();
-    expect(() => run({ ...t1, tools: [] })).toThrow();
-    expect(() =>
-      run({ ...t1, tools: [{ type: o ? 'web_search' : 'web_search_20250305', name: 'web_search' }] }),
-    ).toThrow();
-    if (o) {
-      expect(() => run({ ...t1, parallel_tool_calls: true })).toThrow();
-      expect(() => run({ ...t1, reasoning: { effort: 'high' } })).toThrow();
-      expect(() => run({ ...t1, store: true })).toThrow();
-      const hosted = structuredClone(t2);
-      hosted.input.push({ type: 'custom_tool_call', call_id: 'x', name: 'read', input: '{}' });
-      expect(() => run(hosted)).toThrow();
-      const reasoning = structuredClone(t2);
-      reasoning.input.splice(2, 0, { type: 'reasoning', summary: [] });
-      expect(() => run(reasoning)).toThrow();
-      const developer = structuredClone(t2);
-      developer.input[0] = { role: 'developer', content: 'ambient' };
-      expect(() => run(developer)).toThrow();
-      const orphan = structuredClone(t2);
-      last(orphan.input).call_id = 'unseen';
-      expect(() => run(orphan)).toThrow();
-      const image = structuredClone(t2);
-      last(image.input).output = [{ type: 'input_image', image_url: 'data:x' }];
-      expect(() => run(image)).toThrow();
-    } else {
-      expect(() => run({ ...t1, thinking: { type: 'enabled', budget_tokens: 1024 } })).toThrow();
-      expect(() => run({ ...t1, metadata: { user_id: 'x' } })).toThrow();
-      expect(() => run({ ...t1, cache_control: { type: 'ephemeral' } })).toThrow();
-      const thinking = structuredClone(t2);
-      thinking.messages[1]!.content.unshift({ type: 'thinking', thinking: 'x', signature: 'y' });
-      expect(() => run(thinking)).toThrow();
-      const hosted = structuredClone(t2);
-      hosted.messages[1]!.content.push({
-        type: 'server_tool_use',
-        id: 'srv_1',
-        name: 'web_search',
-        input: {},
-      });
-      expect(() => run(hosted)).toThrow();
-      const misplaced = structuredClone(t2);
-      misplaced.messages[2]!.role = 'assistant';
-      expect(() => run(misplaced)).toThrow();
-      const orphan = structuredClone(t2);
-      last(orphan.messages).content[0]!.tool_use_id = 'unseen';
-      expect(() => run(orphan)).toThrow();
-      const unpaired = structuredClone(t2);
-      unpaired.messages[1]!.content[0]!.id = 'changed';
-      expect(() => run(unpaired)).toThrow();
-      const stragglers = structuredClone(t1);
-      stragglers.messages.push({ role: 'user', content: last(t1.messages).content });
-      expect(() => run(stragglers)).toThrow();
-    }
-    const secret = structuredClone(t2);
-    if (o) secret.input.at(-1)!.output = 'api_key = "ak123456789"';
-    else secret.messages.at(-1)!.content[0]!.content = 'api_key = "ak123456789"';
-    expect(() => run(secret)).toThrow();
-    const arg = structuredClone(t2);
-    if (o) arg.input.at(-2)!.arguments = '{"note":"api_key = ak123456789"}';
-    else arg.messages.at(-2)!.content[0]!.input = { path: 'Bearer ' + 'x'.repeat(20) };
-    expect(() => run(arg)).toThrow();
-    const oversized = structuredClone(t1);
-    if (o) ((oversized.input[1]!.content as FixtureItem[])[0]!).text = 'x'.repeat(96001);
-    else oversized.messages[0]!.content[0]!.text = 'x'.repeat(96001);
-    expect(() => run(oversized)).toThrow();
-    const many = structuredClone(t2);
-    const count: unknown[] = o ? many.input : many.messages;
-    for (let i = 0; i < 600; i++) count.push(structuredClone(count[1]!));
-    expect(() => run(many)).toThrow();
-    const wide = structuredClone(t1);
-    wide.tools = Array.from({ length: 33 }, (_, i) => ({
-      ...wide.tools[0],
-      name: 'tool' + i,
-    }));
-    expect(() => run(wide)).toThrow();
-  });
+  test(
+    route + ' agentic seat still refuses hosted tools, secrets, oversize and drift',
+    async () => {
+      const o = route === 'responses';
+      const t1 = await turn(route, 1);
+      const t2 = await turn(route, 2);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      const last = <T>(v: T[]): T => v[v.length - 1]!;
+      expect(() => run({ ...t1, project: 'other' })).toThrow();
+      expect(() => run({ ...t1, stream: false })).toThrow();
+      expect(() => run({ ...t1, tool_choice: 'required' })).toThrow();
+      expect(() => run({ ...t1, tools: [] })).toThrow();
+      expect(() =>
+        run({
+          ...t1,
+          tools: [
+            {
+              type: o ? 'web_search' : 'web_search_20250305',
+              name: 'web_search',
+            },
+          ],
+        }),
+      ).toThrow();
+      if (o) {
+        expect(() => run({ ...t1, parallel_tool_calls: true })).toThrow();
+        expect(() => run({ ...t1, reasoning: { effort: 'high' } })).toThrow();
+        expect(() => run({ ...t1, store: true })).toThrow();
+        const hosted = structuredClone(t2);
+        hosted.input.push({
+          type: 'custom_tool_call',
+          call_id: 'x',
+          name: 'read',
+          input: '{}',
+        });
+        expect(() => run(hosted)).toThrow();
+        const reasoning = structuredClone(t2);
+        reasoning.input.splice(2, 0, { type: 'reasoning', summary: [] });
+        expect(() => run(reasoning)).toThrow();
+        const developer = structuredClone(t2);
+        developer.input[0] = { role: 'developer', content: 'ambient' };
+        expect(() => run(developer)).toThrow();
+        const orphan = structuredClone(t2);
+        last(orphan.input).call_id = 'unseen';
+        expect(() => run(orphan)).toThrow();
+        const image = structuredClone(t2);
+        last(image.input).output = [{ type: 'input_image', image_url: 'data:x' }];
+        expect(() => run(image)).toThrow();
+      } else {
+        expect(() => run({ ...t1, thinking: { type: 'enabled', budget_tokens: 1024 } })).toThrow();
+        expect(() => run({ ...t1, metadata: { user_id: 'x' } })).toThrow();
+        expect(() => run({ ...t1, cache_control: { type: 'ephemeral' } })).toThrow();
+        const thinking = structuredClone(t2);
+        thinking.messages[1]!.content.unshift({
+          type: 'thinking',
+          thinking: 'x',
+          signature: 'y',
+        });
+        expect(() => run(thinking)).toThrow();
+        const hosted = structuredClone(t2);
+        hosted.messages[1]!.content.push({
+          type: 'server_tool_use',
+          id: 'srv_1',
+          name: 'web_search',
+          input: {},
+        });
+        expect(() => run(hosted)).toThrow();
+        const misplaced = structuredClone(t2);
+        misplaced.messages[2]!.role = 'assistant';
+        expect(() => run(misplaced)).toThrow();
+        const orphan = structuredClone(t2);
+        last(orphan.messages).content[0]!.tool_use_id = 'unseen';
+        expect(() => run(orphan)).toThrow();
+        const unpaired = structuredClone(t2);
+        unpaired.messages[1]!.content[0]!.id = 'changed';
+        expect(() => run(unpaired)).toThrow();
+        const stragglers = structuredClone(t1);
+        stragglers.messages.push({
+          role: 'user',
+          content: last(t1.messages).content,
+        });
+        expect(() => run(stragglers)).toThrow();
+      }
+      const secret = structuredClone(t2);
+      if (o) secret.input.at(-1)!.output = 'api_key = "ak123456789"';
+      else secret.messages.at(-1)!.content[0]!.content = 'api_key = "ak123456789"';
+      expect(() => run(secret)).toThrow();
+      const arg = structuredClone(t2);
+      if (o) arg.input.at(-2)!.arguments = '{"note":"api_key = ak123456789"}';
+      else
+        arg.messages.at(-2)!.content[0]!.input = {
+          path: 'Bearer ' + 'x'.repeat(20),
+        };
+      expect(() => run(arg)).toThrow();
+      const oversized = structuredClone(t1);
+      if (o) (oversized.input[1]!.content as FixtureItem[])[0]!.text = 'x'.repeat(96001);
+      else oversized.messages[0]!.content[0]!.text = 'x'.repeat(96001);
+      expect(() => run(oversized)).toThrow();
+      const many = structuredClone(t2);
+      const count: unknown[] = o ? many.input : many.messages;
+      for (let i = 0; i < 600; i++) count.push(structuredClone(count[1]!));
+      expect(() => run(many)).toThrow();
+      const wide = structuredClone(t1);
+      wide.tools = Array.from({ length: 33 }, (_, i) => ({
+        ...wide.tools[0],
+        name: 'tool' + i,
+      }));
+      expect(() => run(wide)).toThrow();
+    },
+  );
 }
 
 for (const route of ['responses', 'messages'] as const) {
@@ -358,10 +404,16 @@ for (const route of ['responses', 'messages'] as const) {
     const key = 'AKIAABCDEFGHIJKLMNOP';
     const keyed = structuredClone(t2);
     if (o) {
-      keyed.tools[0]!.parameters = { type: 'object', properties: { [key]: { type: 'string' } } };
+      keyed.tools[0]!.parameters = {
+        type: 'object',
+        properties: { [key]: { type: 'string' } },
+      };
     } else {
       keyed.messages[1]!.content[0]!.input = { [key]: 'fixture.txt' };
-      keyed.tools[0]!.input_schema = { type: 'object', properties: { [key]: { type: 'string' } } };
+      keyed.tools[0]!.input_schema = {
+        type: 'object',
+        properties: { [key]: { type: 'string' } },
+      };
     }
     expect(() => run(keyed)).toThrow();
   });
@@ -410,7 +462,12 @@ for (const route of ['responses', 'messages'] as const) {
     // Tool names must match the documented upstream grammar and length bound:
     // OpenAI carries the chosen 64-char fail-closed assumption, Anthropic
     // documents 128 characters.
-    for (const name of ['bad name', 'bad.name', '', ...(o ? ['x'.repeat(65)] : ['x'.repeat(129)])]) {
+    for (const name of [
+      'bad name',
+      'bad.name',
+      '',
+      ...(o ? ['x'.repeat(65)] : ['x'.repeat(129)]),
+    ]) {
       const body = structuredClone(t1);
       body.tools[0]!.name = name;
       expect(() => run(body)).toThrow();
@@ -460,7 +517,11 @@ test('responses agentic requires at least one user item', async () => {
     ...structuredClone(t1),
     input: [
       t1.input[0]!,
-      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'done' }],
+      },
     ],
   };
   expect(() => agenticBody('responses', noUser, ['approved-project'])).toThrow();
@@ -580,16 +641,225 @@ test('responses agentic arguments must be a bounded JSON object', async () => {
 });
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic tool declarations reject duplicate names and non-object roots', async () => {
+  test(
+    route + ' agentic tool declarations reject duplicate names and non-object roots',
+    async () => {
+      const t1 = await turn(route, 1);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      const dup = structuredClone(t1);
+      dup.tools[1] = structuredClone(dup.tools[0]!);
+      expect(() => run(dup)).toThrow();
+      const rootless = structuredClone(t1);
+      if (route === 'responses') rootless.tools[0]!.parameters = { properties: {} };
+      else rootless.tools[0]!.input_schema = { properties: {} };
+      expect(() => run(rootless)).toThrow();
+    },
+  );
+}
+
+test('messages agentic refuses more than four cache breakpoints', async () => {
+  const m1 = await turn('messages', 1);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  // The captured body already carries three markers (system, first text,
+  // last tool); one more reaches the documented Anthropic limit.
+  const atLimit = structuredClone(m1);
+  atLimit.tools[0]!.cache_control = { type: 'ephemeral' };
+  expect(() => run(atLimit)).not.toThrow();
+  const over = structuredClone(m1);
+  over.tools[0]!.cache_control = { type: 'ephemeral' };
+  over.tools[1]!.cache_control = { type: 'ephemeral' };
+  expect(() => run(over)).toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic refuses tool usage without a declared tool set', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    // A replayed tool loop needs the declarations it will be billed against.
+    const stripped = structuredClone(t2);
+    delete (stripped as Record<string, unknown>).tools;
+    expect(() => run(stripped)).toThrow();
+    // tool_choice is meaningless without tools; upstream 400s it.
+    const choice = structuredClone(t1);
+    delete (choice as Record<string, unknown>).tools;
+    choice.tool_choice = o ? 'auto' : { type: 'auto' };
+    expect(() => run(choice)).toThrow();
+    // A named tool_choice is refused whether or not the name is declared.
+    const named = structuredClone(t1);
+    named.tool_choice = o ? { type: 'function', name: 'read' } : { type: 'tool', name: 'read' };
+    expect(() => run(named)).toThrow();
+    const namedOther = structuredClone(t1);
+    namedOther.tool_choice = o
+      ? { type: 'function', name: 'undeclared' }
+      : { type: 'tool', name: 'undeclared' };
+    expect(() => run(namedOther)).toThrow();
+    // A body that never touches tools stays admissible without them.
+    const plain = structuredClone(t1);
+    delete (plain as Record<string, unknown>).tools;
+    expect(() => run(plain)).not.toThrow();
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic refuses calls naming undeclared tools', async () => {
+    const o = route === 'responses';
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const undeclared = structuredClone(t2);
+    if (o) undeclared.input.find((i) => i.type === 'function_call')!.name = 'undeclared';
+    else undeclared.messages[1]!.content[0]!.name = 'undeclared';
+    expect(() => run(undeclared)).toThrow();
+  });
+}
+
+test('responses agentic output items must follow their calls', async () => {
+  const o2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const swapped = structuredClone(o2);
+  const callIdx = swapped.input.findIndex((i) => i.type === 'function_call');
+  swapped.input.push(swapped.input.splice(callIdx, 1)[0]!);
+  expect(() => run(swapped)).toThrow();
+  const leading = structuredClone(o2);
+  leading.input.unshift({
+    type: 'function_call_output',
+    call_id: 'call_1',
+    output: 'x',
+  });
+  expect(() => run(leading)).toThrow();
+});
+
+test('messages agentic refuses empty or whitespace-only text', async () => {
+  const m1 = await turn('messages', 1);
+  const m2 = await turn('messages', 2);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  const blankUser = structuredClone(m1);
+  blankUser.messages[0]!.content[0]!.text = '   ';
+  expect(() => run(blankUser)).toThrow();
+  const blankSystem = structuredClone(m1);
+  blankSystem.system = [{ type: 'text', text: ' ' }];
+  expect(() => run(blankSystem)).toThrow();
+  const emptyResult = structuredClone(m2);
+  emptyResult.messages[2]!.content[0]!.content = '';
+  expect(() => run(emptyResult)).toThrow();
+  const blankResult = structuredClone(m2);
+  blankResult.messages[2]!.content[0]!.content = ' \n ';
+  expect(() => run(blankResult)).toThrow();
+  const blankItem = structuredClone(m2);
+  blankItem.messages[2]!.content[0]!.content = [
+    { type: 'text', text: 'line' },
+    { type: 'text', text: ' ' },
+  ];
+  expect(() => run(blankItem)).toThrow();
+  const splitResult = structuredClone(m2);
+  splitResult.messages[2]!.content[0]!.content = [
+    { type: 'text', text: 'line one' },
+    { type: 'text', text: 'line two' },
+  ];
+  expect(() => run(splitResult)).not.toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic tool schemas must be structurally valid JSON Schema', async () => {
+    const o = route === 'responses';
     const t1 = await turn(route, 1);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    const dup = structuredClone(t1);
-    dup.tools[1] = structuredClone(dup.tools[0]!);
-    expect(() => run(dup)).toThrow();
-    const rootless = structuredClone(t1);
-    if (route === 'responses') rootless.tools[0]!.parameters = { properties: {} };
-    else rootless.tools[0]!.input_schema = { properties: {} };
-    expect(() => run(rootless)).toThrow();
+    const withSchema = (schema: unknown) => {
+      const body = structuredClone(t1);
+      if (o) body.tools[0]!.parameters = schema;
+      else body.tools[0]!.input_schema = schema;
+      return body;
+    };
+    expect(() => run(withSchema({ type: 'object', properties: { path: 'string' } }))).toThrow();
+    expect(() => run(withSchema({ type: 'object', required: 'path' }))).toThrow();
+    expect(() =>
+      run(withSchema({ type: 'object', properties: { x: { type: 'tensor' } } })),
+    ).toThrow();
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          properties: { x: { type: 'array', items: ['string'] } },
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          properties: { x: { type: 'array', items: true } },
+        }),
+      ),
+    ).toThrow();
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          properties: { x: { type: 'array', items: { type: 'string' } } },
+        }),
+      ),
+    ).not.toThrow();
+    // A union type list of valid JSON Schema types is itself valid.
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          properties: { x: { type: ['string', 'null'] } },
+        }),
+      ),
+    ).not.toThrow();
+  });
+}
+
+test('responses agentic refuses a function tool with no parameters object', async () => {
+  const t1 = await turn('responses', 1);
+  const body = structuredClone(t1);
+  delete (body.tools[0] as Record<string, unknown>).parameters;
+  expect(() => agenticBody('responses', body, ['approved-project'])).toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic scan catches a credential split across adjacent text blocks', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    // Each half alone survives the per-string scan; the join matches it.
+    const halves = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)];
+    const solo = (text: string) => {
+      const body = structuredClone(t1);
+      if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
+      else body.messages[0]!.content[0]!.text = text;
+      return body;
+    };
+    for (const h of halves) expect(() => run(solo(h))).not.toThrow();
+    const split = structuredClone(t1);
+    if (o)
+      split.input[1]!.content = halves.map((text) => ({
+        type: 'input_text',
+        text,
+      }));
+    else
+      split.messages[0]!.content = halves.map((text) => ({
+        type: 'text',
+        text,
+      }));
+    expect(() => run(split)).toThrow();
+    // The same split inside a tool_result content array or a
+    // function_call_output output array is caught identically.
+    const splitResult = structuredClone(t2);
+    if (o)
+      splitResult.input.at(-1)!.output = halves.map((text) => ({
+        type: 'input_text',
+        text,
+      }));
+    else
+      splitResult.messages.at(-1)!.content[0]!.content = halves.map((text) => ({
+        type: 'text',
+        text,
+      }));
+    expect(() => run(splitResult)).toThrow();
   });
 }
 
