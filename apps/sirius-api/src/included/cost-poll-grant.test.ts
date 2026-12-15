@@ -139,7 +139,7 @@ test('a fresh accepted observation matching the excluded prepaid balance is ok w
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -181,7 +181,7 @@ test('a fresh mismatched reading over an older matching one drifts, alerts and e
     expect(readFileSync(join(f.root, 'costs.json'), 'utf8')).toContain('"drift"');
   } finally {
     c.restore();
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -203,7 +203,7 @@ test('a stale matching observation is unknown, never ok', async () => {
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -229,7 +229,7 @@ test('the freshness window widens through the environment', async () => {
   } finally {
     if (window === undefined) delete process.env.SIRIUS_COST_POLL_MAX_AGE_MS;
     else process.env.SIRIUS_COST_POLL_MAX_AGE_MS = window;
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -297,7 +297,7 @@ test('a capture-time prepaid mismatch is kept as a refused reading and drifts', 
     ]);
     expect(process.exitCode).toBe(2);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -332,7 +332,7 @@ test('a real consume-time rejection with a fresh same-lot mismatch drifts and al
     ]);
     expect(process.exitCode).toBe(2);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -355,7 +355,7 @@ test('a stale mismatched reading cannot drift', async () => {
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -385,7 +385,7 @@ test('an in-flight checking claim never feeds the verdict', async () => {
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -462,7 +462,7 @@ test('pool ids sharing a dash prefix keep their own observations', async () => {
     }
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
   }
 });
 
@@ -490,7 +490,7 @@ test('a missing billing credential leaves the verdict unknown, never ok', async 
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -515,7 +515,7 @@ test('a billing API error leaves the verdict unknown, never ok', async () => {
     expect(report.alerts).toBeUndefined();
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
     f.close();
   }
 });
@@ -549,6 +549,6 @@ test('a pool without a prepaid reference or observation stays unknown', async ()
     }
     expect(process.exitCode).toBe(previous);
   } finally {
-    process.exitCode = previous;
+    process.exitCode = previous ?? 0;
   }
 });
