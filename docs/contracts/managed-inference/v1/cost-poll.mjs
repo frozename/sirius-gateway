@@ -12,8 +12,9 @@ try {
     if (item.exitCode !== 0) throw Error('billing item unavailable');
     return resolver.resolve('keychain:' + name + '/sirius-billing');
   });
-  for(const r of report.reports) console.log(r.poolId, r.state);
-  if (report.reports.some(r=>r.state!=='aligned')) process.exitCode = 2;
+  for(const r of report.reports) console.log(r.poolId, r.state, r.grant_vs_prepaid ?? 'unknown');
+  for(const a of report.alerts ?? []) console.log('alert', a.signal, a.pool);
+  if (report.reports.some(r=>r.state!=='aligned') || (report.alerts?.length ?? 0)) process.exitCode = 2;
 } catch {
   console.error('Cost observation unavailable');
   process.exitCode = 1;

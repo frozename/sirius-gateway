@@ -21,24 +21,36 @@ test('private profile has no discovery traffic, legacy listeners or ambient dote
  const response=await server.inject({method,url});
  statuses.push(response.statusCode);
  }
- console.log(JSON.stringify({profile:health.json().profile,probes,statuses}));
+ console.log(JSON.stringify({profile:health.json().profile,commit:health.json().build?.commit,probes,statuses}));
  await app.close();`;
-    const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', '-e', src], {
-      cwd: resolve(import.meta.dir, '../../../..'),
-      env: {
-        HOME: dir,
-        NODE_ENV: 'production',
-        PATH: process.env.PATH,
-        SIRIUS_PROFILE: 'included-loopback',
-        SIRIUS_LOG_LEVEL: 'silent',
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        '--no-install',
+        '--no-env-file',
+        '--define',
+        'SIRIUS_BUILD_COMMIT=' + JSON.stringify('fixture-commit'),
+        '-e',
+        src,
+      ],
+      {
+        cwd: resolve(import.meta.dir, '../../../..'),
+        env: {
+          HOME: dir,
+          NODE_ENV: 'production',
+          PATH: process.env.PATH,
+          SIRIUS_PROFILE: 'included-loopback',
+          SIRIUS_LOG_LEVEL: 'silent',
+        },
+        stdout: 'pipe',
+        stderr: 'inherit',
       },
-      stdout: 'pipe',
-      stderr: 'inherit',
-    });
+    );
     const output = await new Response(child.stdout).text();
     expect(await child.exited).toBe(0);
     expect(JSON.parse(output.trim())).toEqual({
       profile: 'included-loopback',
+      commit: 'fixture-commit',
       probes: 0,
       statuses: [404, 404, 503],
     });
