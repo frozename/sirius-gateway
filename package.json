@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "bun --watch apps/sirius-api/src/main.ts",
     "start": "bun apps/sirius-api/src/main.ts",
-    "build": "bun build apps/sirius-api/src/main.ts --outdir dist --target bun --packages external",
+    "build": "commit=$(git rev-parse HEAD 2>/dev/null || echo unknown); bun build apps/sirius-api/src/main.ts --outdir dist --target bun --packages external --define \"SIRIUS_BUILD_COMMIT='$commit'\"",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
