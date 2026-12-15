@@ -306,6 +306,120 @@ try {
     t.sort((a, b) => a - b);
     console.log('median p95', t[99], t[189]);
   }
+  const inventory2 = dir + '/inventory2',
+    policy2 = dir + '/policy2',
+    ledger2 = dir + '/ledger2';
+  await Bun.write(
+    inventory2,
+    (await Bun.file(import.meta.dir + '/../disabled.yaml').text()).replaceAll(
+      'DISABLED',
+      'CONSERVATIVE_INCLUDED_ONLY',
+    ),
+  );
+  const agentA = crypto.randomUUID(),
+    agentO = crypto.randomUUID();
+  await Bun.write(
+    policy2,
+    JSON.stringify({
+      schemaVersion: 1,
+      clients: [
+        {
+          name: 'agent-a',
+          classification: 'project-source',
+          aliases: ['anthropic-fast'],
+          projects: ['approved-project'],
+          limitNanos: '2000000000',
+          maxOutput: 4096,
+          approvals: [],
+          agentic: true,
+          allowFunctions: true,
+          tokenHash: digest(agentA),
+        },
+        {
+          name: 'agent-o',
+          classification: 'project-source',
+          aliases: ['openai-fast'],
+          projects: ['approved-project'],
+          limitNanos: '2000000000',
+          maxOutput: 4096,
+          approvals: [],
+          agentic: true,
+          allowFunctions: true,
+          tokenHash: digest(agentO),
+        },
+      ],
+    }),
+  );
+  Object.assign(process.env, {
+    LLAMACTL_PROVIDERS_FILE: inventory2,
+    SIRIUS_INCLUDED_POLICY: policy2,
+    SIRIUS_INCLUDED_DB: ledger2,
+  });
+  const db2 = new Ledger(ledger2, true);
+  try {
+    const conservative = loadIncluded();
+    for (const p of conservative.providers) {
+      if (
+        !db2.importGrant({
+          kind: p.kind,
+          poolId: p.poolId,
+          credentialHash: digest(process.env[p.apiKeyRef.slice(1)]!),
+          manifestHash: conservative.manifestHash,
+          org: 'testing',
+          lot: 'trial',
+          generation: 1,
+          revision: 1,
+          issuedAt: now - 9999,
+          observedAt: now,
+          expiresAt: now + 86400000,
+          evidenceUntil: now + 3600000,
+          grantNanos: '10000000000',
+          remainingNanos: '10000000000',
+          limitNanos: '9000000000',
+          externalNanos: '0',
+          marginNanos: '5010000000',
+          proof: digest('offline'),
+          isolated: true,
+          noPaidLiability: true,
+          autoRecharge: false,
+          noPurchasedFunds: true,
+          exclusive: true,
+          pricesConfirmed: true,
+        }) ||
+        !db2.authorizeConservative(p.poolId, {
+          revision: 1,
+          manifestHash: conservative.manifestHash,
+          proof: digest('offline'),
+        })
+      )
+        throw Error('conservative grant');
+    }
+    const fixture = async (route: string, n: number) =>
+      Bun.file(import.meta.dir + `/fixtures/agentic-${route}-turn${n}.json`).json();
+    for (const [route, token, marker] of [
+      ['messages', agentA, 'tool_use'],
+      ['responses', agentO, 'function_call'],
+    ] as const) {
+      for (const n of [1, 2]) {
+        const r = await fetch(direct + '/included/v1/' + route, {
+          method: 'POST',
+          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+          body: JSON.stringify(await fixture(route, n)),
+        });
+        const text = await r.text();
+        if (!r.ok || !text.includes(n === 1 ? marker : 'APPROVED'))
+          throw Error('agentic ' + route + ' turn ' + n + ' failed');
+      }
+    }
+    for (const p of conservative.providers) {
+      const state = db2.status(p.poolId);
+      console.log('agentic', p.kind, state.heldNanos, state.spentNanos);
+      if (state.spentNanos === '0' || state.heldNanos !== '0') process.exitCode = 1;
+    }
+    console.log('agentic two-turn loops settled');
+  } finally {
+    db2.close();
+  }
 } finally {
   db.close();
   await app.close();

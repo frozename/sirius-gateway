@@ -1,60 +1,134 @@
+const usage = (body: any) => ({
+  input_tokens: 100,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  output_tokens: 0,
+});
+const gptUsage = {
+  input_tokens: 100,
+  input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+  output_tokens: 20,
+  total_tokens: 120,
+};
+
+function messagesEvents(body: any) {
+  const result = (body.messages as any[]).some(
+    (m) =>
+      m.role === 'user' &&
+      Array.isArray(m.content) &&
+      m.content.some((b: any) => b.type === 'tool_result'),
+  );
+  const blocks = body.tools && !result;
+  return [
+    {
+      type: 'message_start',
+      message: {
+        type: 'message',
+        role: 'assistant',
+        id: 'msg_fixture',
+        model: body.model,
+        content: [],
+        usage: usage(body),
+      },
+    },
+    blocks
+      ? {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'toolu_fixture', name: 'read', input: {} },
+        }
+      : { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    blocks
+      ? {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'input_json_delta', partial_json: '{"path":"fixture.txt"}' },
+        }
+      : { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'APPROVED' } },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: blocks ? 'tool_use' : 'end_turn' },
+      usage: { output_tokens: 20 },
+    },
+    { type: 'message_stop' },
+  ];
+}
+
+function responsesEvents(body: any) {
+  const result =
+    Array.isArray(body.input) &&
+    body.input.some((i: any) => i.type === 'function_call_output');
+  const call = body.tools && !result;
+  const arguments_ = '{"path":"fixture.txt"}';
+  return [
+    { type: 'response.created', response: { id: 'resp_fixture', status: 'in_progress' } },
+    ...(call
+      ? [
+          {
+            type: 'response.output_item.added',
+            output_index: 0,
+            item: {
+              type: 'function_call',
+              id: 'fc_fixture',
+              call_id: 'call_fixture',
+              name: 'read',
+              arguments: '',
+              status: 'in_progress',
+            },
+          },
+          {
+            type: 'response.function_call_arguments.delta',
+            item_id: 'fc_fixture',
+            output_index: 0,
+            delta: arguments_,
+          },
+          {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              type: 'function_call',
+              id: 'fc_fixture',
+              call_id: 'call_fixture',
+              name: 'read',
+              arguments: arguments_,
+              status: 'completed',
+            },
+          },
+        ]
+      : [
+          {
+            type: 'response.output_item.added',
+            output_index: 0,
+            item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] },
+          },
+          { type: 'response.content_part.added', part: { type: 'output_text', text: '' } },
+          { type: 'response.output_text.delta', delta: 'APPROVED' },
+          {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              type: 'message',
+              id: 'msg_1',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'APPROVED' }],
+            },
+          },
+        ]),
+    {
+      type: 'response.completed',
+      response: {
+        id: 'resp_fixture',
+        model: body.model,
+        status: 'completed',
+        usage: gptUsage,
+      },
+    },
+  ];
+}
+
 export function fake(body: any) {
-  const events = body.messages
-    ? [
-        {
-          type: 'message_start',
-          message: {
-            type: 'message',
-            role: 'assistant',
-            id: 'msg_fixture',
-            model: body.model,
-            content: [],
-            usage: {
-              cache_read_input_tokens: 0,
-              cache_creation_input_tokens: 0,
-              input_tokens: 10,
-              output_tokens: 0,
-            },
-          },
-        },
-        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'APPROVED' } },
-        { type: 'content_block_stop', index: 0 },
-        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
-        { type: 'message_stop' },
-      ]
-    : [
-        { type: 'response.created', response: { id: 'resp_fixture', status: 'in_progress' } },
-        {
-          type: 'response.output_item.added',
-          item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] },
-        },
-        { type: 'response.content_part.added', part: { type: 'output_text', text: '' } },
-        { type: 'response.output_text.delta', delta: 'APPROVED' },
-        {
-          type: 'response.output_item.done',
-          item: {
-            type: 'message',
-            id: 'msg_1',
-            role: 'assistant',
-            content: [{ type: 'output_text', text: 'APPROVED' }],
-          },
-        },
-        {
-          type: 'response.completed',
-          response: {
-            id: 'resp_fixture',
-            model: body.model,
-            status: 'completed',
-            usage: {
-              input_tokens: 10,
-              input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
-              output_tokens: 3,
-              total_tokens: 13,
-            },
-          },
-        },
-      ];
+  const events = body.messages ? messagesEvents(body) : responsesEvents(body);
   return new Response(
     events.map((e) => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join(''),
     { headers: { 'content-type': 'text/event-stream' } },
