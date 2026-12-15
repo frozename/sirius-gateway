@@ -124,8 +124,41 @@ const fixtures = resolve(
   import.meta.dir,
   '../../../../docs/contracts/managed-inference/v1/offline/fixtures',
 );
+// Captured fixtures are loose JSON; these structural views keep the tests
+// strict (the repo admits no `any`) while still allowing deliberate tampering.
+interface FixtureItem {
+  type?: string;
+  role?: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  call_id?: string;
+  tool_use_id?: string;
+  arguments?: string;
+  status?: string;
+  phase?: string;
+  summary?: unknown;
+  input?: unknown;
+  content?: unknown;
+  output?: unknown;
+  thinking?: string;
+  signature?: string;
+}
+interface FixtureMessage {
+  role: string;
+  content: FixtureItem[];
+}
+interface Fixture {
+  project?: string;
+  model?: string;
+  stream?: boolean;
+  tools: Record<string, unknown>[];
+  input: FixtureItem[];
+  messages: FixtureMessage[];
+  [key: string]: unknown;
+}
 const turn = (route: string, n: number) =>
-  Bun.file(resolve(fixtures, `agentic-${route}-turn${n}.json`)).json();
+  Bun.file(resolve(fixtures, `agentic-${route}-turn${n}.json`)).json() as Promise<Fixture>;
 
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' agentic seat accepts a captured three-turn tool loop, gateway-prefixed', async () => {
@@ -150,7 +183,7 @@ for (const route of ['responses', 'messages'] as const) {
     const t1 = await turn(route, 1);
     const t2 = await turn(route, 2);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    const last = (v: any[]) => v[v.length - 1];
+    const last = <T,>(v: T[]): T => v[v.length - 1]!;
     expect(() => run({ ...t1, project: 'other' })).toThrow();
     expect(() => run({ ...t1, stream: false })).toThrow();
     expect(() => run({ ...t1, tool_choice: 'required' })).toThrow();
@@ -182,10 +215,10 @@ for (const route of ['responses', 'messages'] as const) {
       expect(() => run({ ...t1, metadata: { user_id: 'x' } })).toThrow();
       expect(() => run({ ...t1, cache_control: { type: 'ephemeral' } })).toThrow();
       const thinking = structuredClone(t2);
-      thinking.messages[1].content.unshift({ type: 'thinking', thinking: 'x', signature: 'y' });
+      thinking.messages[1]!.content.unshift({ type: 'thinking', thinking: 'x', signature: 'y' });
       expect(() => run(thinking)).toThrow();
       const hosted = structuredClone(t2);
-      hosted.messages[1].content.push({
+      hosted.messages[1]!.content.push({
         type: 'server_tool_use',
         id: 'srv_1',
         name: 'web_search',
@@ -193,33 +226,33 @@ for (const route of ['responses', 'messages'] as const) {
       });
       expect(() => run(hosted)).toThrow();
       const misplaced = structuredClone(t2);
-      misplaced.messages[2].role = 'assistant';
+      misplaced.messages[2]!.role = 'assistant';
       expect(() => run(misplaced)).toThrow();
       const orphan = structuredClone(t2);
-      last(orphan.messages).content[0].tool_use_id = 'unseen';
+      last(orphan.messages).content[0]!.tool_use_id = 'unseen';
       expect(() => run(orphan)).toThrow();
       const unpaired = structuredClone(t2);
-      unpaired.messages[1].content[0].id = 'changed';
+      unpaired.messages[1]!.content[0]!.id = 'changed';
       expect(() => run(unpaired)).toThrow();
       const stragglers = structuredClone(t1);
       stragglers.messages.push({ role: 'user', content: last(t1.messages).content });
       expect(() => run(stragglers)).toThrow();
     }
     const secret = structuredClone(t2);
-    if (o) secret.input.at(-1).output = 'api_key = "ak123456789"';
-    else secret.messages.at(-1).content[0].content = 'api_key = "ak123456789"';
+    if (o) secret.input.at(-1)!.output = 'api_key = "ak123456789"';
+    else secret.messages.at(-1)!.content[0]!.content = 'api_key = "ak123456789"';
     expect(() => run(secret)).toThrow();
     const arg = structuredClone(t2);
-    if (o) arg.input.at(-2).arguments = '{"note":"api_key = ak123456789"}';
-    else arg.messages.at(-2).content[0].input = { path: 'Bearer ' + 'x'.repeat(20) };
+    if (o) arg.input.at(-2)!.arguments = '{"note":"api_key = ak123456789"}';
+    else arg.messages.at(-2)!.content[0]!.input = { path: 'Bearer ' + 'x'.repeat(20) };
     expect(() => run(arg)).toThrow();
     const oversized = structuredClone(t1);
-    if (o) oversized.input[1].content[0].text = 'x'.repeat(96001);
-    else oversized.messages[0].content[0].text = 'x'.repeat(96001);
+    if (o) ((oversized.input[1]!.content as FixtureItem[])[0]!).text = 'x'.repeat(96001);
+    else oversized.messages[0]!.content[0]!.text = 'x'.repeat(96001);
     expect(() => run(oversized)).toThrow();
     const many = structuredClone(t2);
-    const count = o ? many.input : many.messages;
-    for (let i = 0; i < 600; i++) count.push(structuredClone(count[1]));
+    const count: unknown[] = o ? many.input : many.messages;
+    for (let i = 0; i < 600; i++) count.push(structuredClone(count[1]!));
     expect(() => run(many)).toThrow();
     const wide = structuredClone(t1);
     wide.tools = Array.from({ length: 33 }, (_, i) => ({
@@ -239,10 +272,10 @@ for (const route of ['responses', 'messages'] as const) {
     const key = 'AKIAABCDEFGHIJKLMNOP';
     const keyed = structuredClone(t2);
     if (o) {
-      keyed.tools[0].parameters = { type: 'object', properties: { [key]: { type: 'string' } } };
+      keyed.tools[0]!.parameters = { type: 'object', properties: { [key]: { type: 'string' } } };
     } else {
-      keyed.messages[1].content[0].input = { [key]: 'fixture.txt' };
-      keyed.tools[0].input_schema = { type: 'object', properties: { [key]: { type: 'string' } } };
+      keyed.messages[1]!.content[0]!.input = { [key]: 'fixture.txt' };
+      keyed.tools[0]!.input_schema = { type: 'object', properties: { [key]: { type: 'string' } } };
     }
     expect(() => run(keyed)).toThrow();
   });
@@ -276,8 +309,8 @@ for (const route of ['responses', 'messages'] as const) {
     let deep: unknown = 'fixture';
     for (let i = 0; i < 128; i++) deep = { nested: deep };
     const body = structuredClone(t1);
-    if (route === 'responses') body.tools[0].parameters = { type: 'object', properties: { deep } };
-    else body.tools[0].input_schema = { type: 'object', properties: { deep } };
+    if (route === 'responses') body.tools[0]!.parameters = { type: 'object', properties: { deep } };
+    else body.tools[0]!.input_schema = { type: 'object', properties: { deep } };
     expect(() => agenticBody(route, body, ['approved-project'])).toThrow();
   });
 }
@@ -288,28 +321,33 @@ for (const route of ['responses', 'messages'] as const) {
     const t1 = await turn(route, 1);
     const t2 = await turn(route, 2);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    // Tool names must match the documented upstream grammar and length bound.
-    for (const name of ['bad name', 'bad.name', 'x'.repeat(65), '']) {
+    // Tool names must match the documented upstream grammar and length bound:
+    // OpenAI carries the chosen 64-char fail-closed assumption, Anthropic
+    // documents 128 characters.
+    for (const name of ['bad name', 'bad.name', '', ...(o ? ['x'.repeat(65)] : ['x'.repeat(129)])]) {
       const body = structuredClone(t1);
-      body.tools[0].name = name;
+      body.tools[0]!.name = name;
       expect(() => run(body)).toThrow();
     }
+    const named = structuredClone(t1);
+    named.tools[0]!.name = 'x'.repeat(o ? 64 : 128);
+    expect(() => run(named)).not.toThrow();
     // Call ids likewise; reject before reservation, not after a forwarded 400.
     const call = structuredClone(t2);
     if (o) {
-      const item = call.input.find((i: any) => i.type === 'function_call');
-      item.call_id = 'bad call id';
-      const output = call.input.find((i: any) => i.type === 'function_call_output');
-      output.call_id = 'bad call id';
+      const item = call.input.find((i) => i.type === 'function_call');
+      item!.call_id = 'bad call id';
+      const output = call.input.find((i) => i.type === 'function_call_output');
+      output!.call_id = 'bad call id';
     } else {
-      call.messages[1].content[0].id = 'bad call id';
-      call.messages[2].content[0].tool_use_id = 'bad call id';
+      call.messages[1]!.content[0]!.id = 'bad call id';
+      call.messages[2]!.content[0]!.tool_use_id = 'bad call id';
     }
     expect(() => run(call)).toThrow();
     if (o) {
       // function_call.arguments must parse as JSON.
       const args = structuredClone(t2);
-      args.input.find((i: any) => i.type === 'function_call').arguments = 'not json';
+      args.input.find((i) => i.type === 'function_call')!.arguments = 'not json';
       expect(() => run(args)).toThrow();
       // phase is an enum, not arbitrary text.
       const phase = structuredClone(t2);
@@ -320,11 +358,11 @@ for (const route of ['responses', 'messages'] as const) {
         phase: 'experimental',
       });
       expect(() => run(phase)).toThrow();
-      phase.input[2].phase = 'final_answer';
+      phase.input[2]!.phase = 'final_answer';
       expect(() => run(phase)).not.toThrow();
       // function_call ids must match the upstream grammar.
       const id = structuredClone(t2);
-      id.input.find((i: any) => i.type === 'function_call').id = 'bad id!';
+      id.input.find((i) => i.type === 'function_call')!.id = 'bad id!';
       expect(() => run(id)).toThrow();
     }
   });
@@ -335,7 +373,7 @@ test('responses agentic requires at least one user item', async () => {
   const noUser = {
     ...structuredClone(t1),
     input: [
-      t1.input[0],
+      t1.input[0]!,
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
     ],
   };
@@ -350,17 +388,157 @@ for (const route of ['responses', 'messages'] as const) {
     expect(() => run(t3)).not.toThrow();
     if (o) {
       const dup = structuredClone(t3);
-      dup.input.push(structuredClone(dup.input.at(-1)));
+      dup.input.push(structuredClone(dup.input.at(-1)!));
       expect(() => run(dup)).toThrow();
       const dupId = structuredClone(t3);
-      const calls = dupId.input.filter((i: any) => i.type === 'function_call');
-      calls[1].id = calls[0].id;
+      const calls = dupId.input.filter((i) => i.type === 'function_call');
+      calls[1]!.id = calls[0]!.id;
       expect(() => run(dupId)).toThrow();
     } else {
       const dup = structuredClone(t3);
-      const last = dup.messages.at(-1);
-      last.content.push(structuredClone(last.content[0]));
+      const last = dup.messages.at(-1)!;
+      last.content.push(structuredClone(last.content[0]!));
       expect(() => run(dup)).toThrow();
     }
   });
 }
+
+test('messages agentic refuses text ahead of tool results', async () => {
+  // Anthropic requires a following user turn to open with its tool_result
+  // blocks; Pi never emits text before them, so text-first is refused.
+  const t2 = await turn('messages', 2);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  expect(() => run(t2)).not.toThrow();
+  const leading = structuredClone(t2);
+  leading.messages[2]!.content.unshift({ type: 'text', text: 'checking now' });
+  expect(() => run(leading)).toThrow();
+  const trailing = structuredClone(t2);
+  trailing.messages[2]!.content.push({ type: 'text', text: 'noted' });
+  expect(() => run(trailing)).not.toThrow();
+});
+
+test('responses agentic validates item ids per kind with one uniqueness set', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const message = (id: string) => ({
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'working' }],
+    id,
+  });
+  expect(() => run(t2)).not.toThrow();
+  const inserted = structuredClone(t2);
+  inserted.input.splice(1, 0, message('msg_1'));
+  expect(() => run(inserted)).not.toThrow();
+  // A function_call carrying a message-shaped item id is refused.
+  const wrongKind = structuredClone(t2);
+  wrongKind.input.find((i) => i.type === 'function_call')!.id = 'msg_1';
+  expect(() => run(wrongKind)).toThrow();
+  // A message item carrying a call-shaped id is refused, even though the
+  // generic token grammar would accept it.
+  const crossed = structuredClone(t2);
+  crossed.input.splice(1, 0, message('fc_1'));
+  expect(() => run(crossed)).toThrow();
+  // One uniqueness set spans all item kinds: a repeated message id fails.
+  const dup = structuredClone(t2);
+  dup.input.splice(1, 0, message('msg_1'));
+  dup.input.splice(2, 0, message('msg_1'));
+  expect(() => run(dup)).toThrow();
+});
+
+test('responses agentic accepts the documented optional status on replayed calls', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const done = structuredClone(t2);
+  done.input.find((i) => i.type === 'function_call')!.status = 'completed';
+  expect(() => run(done)).not.toThrow();
+  // Only the completed state is accepted for replayed input items.
+  const pending = structuredClone(t2);
+  pending.input.find((i) => i.type === 'function_call')!.status = 'in_progress';
+  expect(() => run(pending)).toThrow();
+});
+
+test('responses agentic scans inside decoded function_call arguments', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  // \u escapes hide a secret-shaped key from any raw-text scan; the decoded
+  // value must be scanned too.
+  const keyed = structuredClone(t2);
+  keyed.input.find((i) => i.type === 'function_call')!.arguments =
+    '{"\\u0041KIAABCDEFGHIJKLMNOP":"fixture.txt"}';
+  expect(() => run(keyed)).toThrow();
+  const valued = structuredClone(t2);
+  valued.input.find((i) => i.type === 'function_call')!.arguments =
+    '{"note":"\\u0042earer fake123456789"}';
+  expect(() => run(valued)).toThrow();
+});
+
+test('responses agentic arguments must be a bounded JSON object', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const set = (args: string) => {
+    const body = structuredClone(t2);
+    body.input.find((i) => i.type === 'function_call')!.arguments = args;
+    return body;
+  };
+  // Pi replays JSON.stringify of the parsed tool input, so a parameterless
+  // call arrives as "{}"; an empty string never appears in real traffic.
+  expect(() => run(set('{}'))).not.toThrow();
+  expect(() => run(set(''))).toThrow();
+  expect(() => run(set('"scalar"'))).toThrow();
+  expect(() => run(set('[1,2]'))).toThrow();
+  expect(() => run(set('null'))).toThrow();
+  expect(() => run(set('42'))).toThrow();
+  // The length bound applies before parsing.
+  expect(() => run(set('{"a":"' + 'x'.repeat(96000) + '"}'))).toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic tool declarations reject duplicate names and non-object roots', async () => {
+    const t1 = await turn(route, 1);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const dup = structuredClone(t1);
+    dup.tools[1] = structuredClone(dup.tools[0]!);
+    expect(() => run(dup)).toThrow();
+    const rootless = structuredClone(t1);
+    if (route === 'responses') rootless.tools[0]!.parameters = { properties: {} };
+    else rootless.tools[0]!.input_schema = { properties: {} };
+    expect(() => run(rootless)).toThrow();
+  });
+}
+
+test('prepare re-measures the wire cap after upstream model substitution', async () => {
+  // prepare() replaces the public alias with the longer upstream model id,
+  // so a wire sitting exactly on the cap can cross it after substitution;
+  // the cap must hold on the final wire, before the ledger reserves.
+  const t1 = await turn('messages', 1);
+  const client = {
+    classification: 'project-source',
+    agentic: true,
+    allowFunctions: true,
+    maxOutput: 4096,
+  } as Client;
+  const bodyAt = (tail: number) => ({
+    ...t1,
+    messages: Array.from({ length: 9 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: [{ type: 'text', text: 'x'.repeat(i === 8 ? tail : 96000) }],
+    })),
+  });
+  const pre = (tail: number) =>
+    Buffer.byteLength(
+      JSON.stringify(agenticBody('messages', bodyAt(tail), ['approved-project']).wire),
+      'utf8',
+    );
+  const tail = 786433 - pre(1);
+  expect(tail).toBeGreaterThan(1);
+  expect(tail).toBeLessThanOrEqual(96000);
+  expect(pre(tail)).toBe(786432);
+  expect(() =>
+    prepare(
+      'claude-haiku-5-5',
+      agenticBody('messages', bodyAt(tail), ['approved-project']).wire,
+      client,
+    ),
+  ).toThrow();
+});

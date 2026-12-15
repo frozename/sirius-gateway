@@ -23,7 +23,7 @@ function messagesEvents(body: any) {
       Array.isArray(m.content) &&
       m.content.some((b: any) => b.type === 'tool_result'),
   );
-  const blocks = body.tools && !result;
+  const blocks = toolLoop(body) && !result;
   return [
     {
       type: 'message_start',
@@ -64,14 +64,18 @@ function responsesEvents(body: any) {
   const result =
     Array.isArray(body.input) &&
     body.input.some((i: any) => i.type === 'function_call_output');
-  const call = body.tools && !result;
+  const call = toolLoop(body) && !result;
   const arguments_ = '{"path":"fixture.txt"}';
   return [
-    { type: 'response.created', response: { id: 'resp_fixture', status: 'in_progress' } },
+    // Event shapes mirror what capture-pi.ts records from the real Pi stream
+    // against the pinned client, so the offline fixture cannot drift from the
+    // grammar the pinned SDK parses.
+    { type: 'response.created', response: { id: 'resp_fixture', status: 'in_progress', model: body.model } },
     ...(call
       ? [
           {
             type: 'response.output_item.added',
+            output_index: 0,
             item: {
               type: 'function_call',
               id: 'fc_fixture',
@@ -84,10 +88,12 @@ function responsesEvents(body: any) {
           {
             type: 'response.function_call_arguments.delta',
             item_id: 'fc_fixture',
+            output_index: 0,
             delta: arguments_,
           },
           {
             type: 'response.output_item.done',
+            output_index: 0,
             item: {
               type: 'function_call',
               id: 'fc_fixture',
@@ -101,16 +107,31 @@ function responsesEvents(body: any) {
       : [
           {
             type: 'response.output_item.added',
+            output_index: 0,
             item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] },
           },
-          { type: 'response.content_part.added', part: { type: 'output_text', text: '' } },
-          { type: 'response.output_text.delta', delta: 'APPROVED' },
+          {
+            type: 'response.content_part.added',
+            item_id: 'msg_1',
+            output_index: 0,
+            content_index: 0,
+            part: { type: 'output_text', text: '' },
+          },
+          {
+            type: 'response.output_text.delta',
+            item_id: 'msg_1',
+            output_index: 0,
+            content_index: 0,
+            delta: 'APPROVED',
+          },
           {
             type: 'response.output_item.done',
+            output_index: 0,
             item: {
               type: 'message',
               id: 'msg_1',
               role: 'assistant',
+              status: 'completed',
               content: [{ type: 'output_text', text: 'APPROVED' }],
             },
           },

@@ -1,4 +1,4 @@
-import { segmentScoped } from './scoped';
+import { segmentScoped, WIRE_CAP_BYTES } from './scoped';
 import { z } from 'zod';
 import { cost } from '@sirius/policy/credits/pricing';
 import type { Client } from './config';
@@ -107,12 +107,18 @@ export function prepare(model: string, body: unknown, client: Client) {
   if (model === 'gpt-6.2-sol' && 'reasoning' in parsed && parsed.reasoning?.effort === 'none')
     throw Error('unsupported effort');
   const wire = { ...parsed, model, ...(openai ? { max_output_tokens: max } : {}) };
+  const serialized = JSON.stringify(
+    client.classification === 'project-source' && !client.agentic
+      ? segmentScoped(model, wire)
+      : wire,
+  );
+  // The upstream model id replaces the public alias, so the final wire can be
+  // larger than the cap agentic admission measured before substitution;
+  // enforce the cap here, on the exact bytes, before the ledger reserves.
+  if (client.agentic && Buffer.byteLength(serialized, 'utf8') > WIRE_CAP_BYTES)
+    throw Error('wire cap');
   return {
-    wire: JSON.stringify(
-      client.classification === 'project-source' && !client.agentic
-        ? segmentScoped(model, wire)
-        : wire,
-    ),
+    wire: serialized,
     max,
     stream: parsed.stream === true,
   };

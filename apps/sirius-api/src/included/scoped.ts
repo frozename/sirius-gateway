@@ -47,24 +47,45 @@ export function scopedBody(route: 'responses' | 'messages', raw: unknown, projec
 
 const toolText = (type: 'input_text' | 'output_text') =>
   z.strictObject({ type: z.literal(type), text: z.string().min(1).max(96000) });
-// Tool names and call ids are echoed back upstream. Constrain them to the
-// documented grammar and the strictest documented length so a schema-valid
-// body can never earn a 400 after reservation (a durable hold on the pool).
-const upstreamToken = /^[A-Za-z0-9_-]{1,64}$/;
-const toolName = z.string().regex(upstreamToken);
-const callId = z.string().regex(upstreamToken);
-const jsonText = (message: string) =>
-  z.string().refine(
-    (value) => {
-      try {
-        JSON.parse(value);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    message,
-  );
+// Tool names, call ids and item ids are echoed back upstream. Each field is
+// constrained to the grammar its provider documents and everything else is
+// refused, so a schema-valid body does not earn a post-reservation 400 (a
+// durable hold on the pool). Residual risk, stated truthfully: provider
+// semantics this schema does not encode (for example an invalid JSON Schema
+// node below the root) can still 400 upstream after admission.
+const token = '[A-Za-z0-9_-]';
+// Anthropic documents custom tool names as 1-128 characters of letters,
+// digits, underscores and hyphens (SDK tool documentation).
+const anthropicToolName = z.string().regex(new RegExp('^' + token + '{1,128}$'));
+// pi-ai normalizes tool ids to this grammar and cites Anthropic's documented
+// 64-character maximum; both bounds come from that cited requirement.
+const anthropicId = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+// Chosen fail-closed assumption (unconfirmed upstream): the OpenAI Responses
+// SDK publishes no charset or length bound for function tool names or for
+// opaque call ids, so the 64-character id ceiling and token charset apply to
+// both.
+const openaiToken = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+// pi-ai drops replayed item ids that do not match the item kind -
+// function_call ids are fc_* and message ids msg_* - so the prefixes are
+// confirmed by the client; the 64-character total ceiling stays an assumption.
+const openaiCallItemId = z.string().regex(new RegExp('^fc_' + token + '{1,61}$'));
+const openaiMessageItemId = z.string().regex(new RegExp('^msg_' + token + '{1,61}$'));
+// Pi replays arguments as JSON.stringify of the parsed tool input, so a
+// replayed call always carries a non-empty JSON object; an empty string,
+// a scalar or an array never appears in captured Pi traffic and is refused
+// rather than guessed at. The length bound is applied before parsing so a
+// pathological string never reaches JSON.parse.
+const jsonArguments = z
+  .string()
+  .max(96000)
+  .refine((value) => {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+    } catch {
+      return false;
+    }
+  }, 'arguments must be a JSON object');
 const aBlock = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('text'),
@@ -73,14 +94,14 @@ const aBlock = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('tool_use'),
-    id: callId,
-    name: toolName,
+    id: anthropicId,
+    name: anthropicToolName,
     input: z.record(z.string(), z.unknown()),
     cache_control: cache,
   }),
   z.strictObject({
     type: z.literal('tool_result'),
-    tool_use_id: callId,
+    tool_use_id: anthropicId,
     content: z.union([
       z.string().max(96000),
       z
@@ -109,10 +130,12 @@ const anthropicAgentic = z
     tools: z
       .array(
         z.strictObject({
-          name: toolName,
+          name: anthropicToolName,
           description: z.string().max(8192).optional(),
           eager_input_streaming: z.boolean().optional(),
-          input_schema: z.object({}).passthrough(),
+          // Pi and the captured fixtures always send an object-rooted schema;
+          // anything else is refused instead of forwarded.
+          input_schema: z.object({ type: z.literal('object') }).passthrough(),
           cache_control: cache,
         }),
       )
@@ -125,6 +148,11 @@ const anthropicAgentic = z
     const list = body.messages;
     if (list[0]!.role !== 'user' || list.at(-1)!.role !== 'user')
       ctx.addIssue({ code: 'custom', message: 'user boundary' });
+    const names = new Set<string>();
+    for (const tool of body.tools ?? []) {
+      if (names.has(tool.name)) ctx.addIssue({ code: 'custom', message: 'duplicate tool' });
+      else names.add(tool.name);
+    }
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
@@ -143,6 +171,14 @@ const anthropicAgentic = z
       }
       if (i > 0 && msg.role === list[i - 1]!.role)
         ctx.addIssue({ code: 'custom', message: 'alternating roles' });
+      if (msg.role === 'user') {
+        // The follow-up to an assistant tool_use turn must open with its
+        // tool_result blocks: any text block ahead of a result is refused
+        // (Pi never emits that shape).
+        const firstText = msg.content.findIndex((b) => b.type === 'text');
+        if (firstText !== -1 && msg.content.some((b, j) => b.type === 'tool_result' && j > firstText))
+          ctx.addIssue({ code: 'custom', message: 'result order' });
+      }
       const calls = msg.role === 'assistant' ? msg.content.filter((b) => b.type === 'tool_use') : [];
       const results = msg.role === 'user' ? msg.content.filter((b) => b.type === 'tool_result') : [];
       if (
@@ -193,20 +229,23 @@ const oItem = z.union([
       )
       .min(1)
       .max(32),
-    id: callId.optional(),
+    id: openaiMessageItemId.optional(),
     status: z.literal('completed').optional(),
     phase: z.enum(['commentary', 'final_answer']).optional(),
   }),
   z.strictObject({
     type: z.literal('function_call'),
-    id: callId.optional(),
-    call_id: callId,
-    name: toolName,
-    arguments: jsonText('arguments must be JSON').max(96000),
+    id: openaiCallItemId.optional(),
+    // Documented optional upstream field on replayed input items; only the
+    // completed state is accepted here.
+    status: z.literal('completed').optional(),
+    call_id: openaiToken,
+    name: openaiToken,
+    arguments: jsonArguments,
   }),
   z.strictObject({
     type: z.literal('function_call_output'),
-    call_id: callId,
+    call_id: openaiToken,
     output: z.union([z.string().max(96000), z.array(toolText('input_text')).min(1).max(32)]),
   }),
 ]);
@@ -228,9 +267,11 @@ const openaiAgentic = z
       .array(
         z.strictObject({
           type: z.literal('function'),
-          name: toolName,
+          name: openaiToken,
           description: z.string().max(8192).optional(),
-          parameters: z.object({}).passthrough().optional(),
+          // Pi and the captured fixtures always send an object-rooted schema;
+          // anything else is refused instead of forwarded.
+          parameters: z.object({ type: z.literal('object') }).passthrough().optional(),
         }),
       )
       .min(1)
@@ -247,22 +288,32 @@ const openaiAgentic = z
       ctx.addIssue({ code: 'custom', message: 'missing user item' });
     const seen = new Set<string>();
     const answered = new Set<string>();
+    const names = new Set<string>();
+    for (const tool of body.tools ?? []) {
+      if (names.has(tool.name)) ctx.addIssue({ code: 'custom', message: 'duplicate tool' });
+      else names.add(tool.name);
+    }
+    // One uniqueness set across all item kinds, not per kind.
     const itemIds = new Set<string>();
     for (const [i, item] of body.input.entries()) {
       if (i > 0 && 'role' in item && item.role === 'system')
         ctx.addIssue({ code: 'custom', message: 'extra system item' });
       if (!('type' in item)) continue;
       if (item.type === 'function_call') {
-        // Exactly one call and one output per call_id, and no repeated item
-        // ids. (Set.add returns the set, so dedupe with has/add.)
+        // Exactly one call and one output per call_id. (Set.add returns the
+        // set, so dedupe with has/add.)
         if (seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
         else seen.add(item.call_id);
-        if (item.id !== undefined) {
-          if (itemIds.has(item.id))
-            ctx.addIssue({ code: 'custom', message: 'duplicate call id' });
-          else itemIds.add(item.id);
+      }
+      // One uniqueness set spans function_call and message item ids alike.
+      if (item.type === 'function_call' || item.type === 'message') {
+        const id = 'id' in item ? item.id : undefined;
+        if (id !== undefined) {
+          if (itemIds.has(id)) ctx.addIssue({ code: 'custom', message: 'duplicate item id' });
+          else itemIds.add(id);
         }
-      } else if (item.type === 'function_call_output') {
+      }
+      if (item.type === 'function_call_output') {
         if (!seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'orphan output' });
         else if (answered.has(item.call_id))
           ctx.addIssue({ code: 'custom', message: 'duplicate output' });
@@ -276,16 +327,22 @@ const openaiAgentic = z
 // Same ambient-prompt rationale as scopedBody: the harness system text carries
 // checkout paths and repository instructions, so the gateway replaces it.
 // Property names count too: a credential can hide in a tool-input or schema
-// key. Bounded depth fails closed instead of trusting pathological nesting.
-const LEAKED_DEPTH = 64;
+// key. The bound caps how deeply containers are descended; beyond it the scan
+// fails closed instead of trusting pathological nesting.
+const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
 function leaked(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return SECRET.test(value);
-  if (depth > LEAKED_DEPTH) throw Error('unapproved context');
+  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw Error('unapproved context');
   if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1));
   if (value !== null && typeof value === 'object')
-    return Object.entries(value).some(([k, v]) => leaked(k, depth + 1) || leaked(v, depth + 1));
+    // Keys are strings, so the container bound does not apply to them.
+    return Object.entries(value).some(([k, v]) => leaked(k) || leaked(v, depth + 1));
   return false;
 }
+// The cap bounds what actually travels on the agentic wire: UTF-8 bytes, not
+// UTF-16 code units. prepare() re-checks it after the upstream model id
+// substitution, still before the ledger reservation.
+export const WIRE_CAP_BYTES = 786432;
 export function agenticBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
   const body = route === 'responses' ? openaiAgentic.parse(raw) : anthropicAgentic.parse(raw);
   if (!projects.includes(body.project)) throw Error('unapproved context');
@@ -294,8 +351,19 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
   else wire.system[0].text = system;
-  // The cap bounds what actually travels: UTF-8 bytes, not UTF-16 code units.
-  if (Buffer.byteLength(JSON.stringify(wire), 'utf8') > 786432 || leaked(wire))
+  // JSON unicode escapes can hide a secret-shaped key or value from a scan
+  // of the raw text, so the decoded argument values are scanned too. The
+  // schema already guarantees these parse as objects.
+  const decoded: unknown[] = [];
+  if ('input' in wire)
+    for (const item of wire.input)
+      if ('type' in item && item.type === 'function_call')
+        decoded.push(JSON.parse(item.arguments));
+  if (
+    Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES ||
+    leaked(wire) ||
+    decoded.some((v) => leaked(v))
+  )
     throw Error('unapproved context');
   return { project, wire };
 }
