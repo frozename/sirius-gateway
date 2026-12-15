@@ -47,8 +47,24 @@ export function scopedBody(route: 'responses' | 'messages', raw: unknown, projec
 
 const toolText = (type: 'input_text' | 'output_text') =>
   z.strictObject({ type: z.literal(type), text: z.string().min(1).max(96000) });
-const toolName = z.string().min(1).max(128);
-const callId = z.string().min(1).max(128);
+// Tool names and call ids are echoed back upstream. Constrain them to the
+// documented grammar and the strictest documented length so a schema-valid
+// body can never earn a 400 after reservation (a durable hold on the pool).
+const upstreamToken = /^[A-Za-z0-9_-]{1,64}$/;
+const toolName = z.string().regex(upstreamToken);
+const callId = z.string().regex(upstreamToken);
+const jsonText = (message: string) =>
+  z.string().refine(
+    (value) => {
+      try {
+        JSON.parse(value);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    message,
+  );
 const aBlock = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('text'),
@@ -110,10 +126,21 @@ const anthropicAgentic = z
     if (list[0]!.role !== 'user' || list.at(-1)!.role !== 'user')
       ctx.addIssue({ code: 'custom', message: 'user boundary' });
     const ids = new Set<string>();
+    const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
-      for (const b of msg.content)
-        if (b.type === 'tool_use' && !ids.add(b.id))
-          ctx.addIssue({ code: 'custom', message: 'duplicate call' });
+      // Exactly one call and one result per id: duplicates are refused here,
+      // not forwarded. (Set.add returns the set, so dedupe with has/add.)
+      for (const b of msg.content) {
+        if (b.type === 'tool_use') {
+          if (ids.has(b.id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
+          else ids.add(b.id);
+        }
+        if (b.type === 'tool_result') {
+          if (resultIds.has(b.tool_use_id))
+            ctx.addIssue({ code: 'custom', message: 'duplicate result' });
+          else resultIds.add(b.tool_use_id);
+        }
+      }
       if (i > 0 && msg.role === list[i - 1]!.role)
         ctx.addIssue({ code: 'custom', message: 'alternating roles' });
       const calls = msg.role === 'assistant' ? msg.content.filter((b) => b.type === 'tool_use') : [];
@@ -166,16 +193,16 @@ const oItem = z.union([
       )
       .min(1)
       .max(32),
-    id: z.string().min(1).max(128).optional(),
+    id: callId.optional(),
     status: z.literal('completed').optional(),
-    phase: z.string().max(64).optional(),
+    phase: z.enum(['commentary', 'final_answer']).optional(),
   }),
   z.strictObject({
     type: z.literal('function_call'),
-    id: z.string().min(1).max(128).optional(),
+    id: callId.optional(),
     call_id: callId,
     name: toolName,
-    arguments: z.string().max(96000),
+    arguments: jsonText('arguments must be JSON').max(96000),
   }),
   z.strictObject({
     type: z.literal('function_call_output'),
@@ -215,16 +242,30 @@ const openaiAgentic = z
     const first = body.input[0];
     if (!first || !('role' in first) || first.role !== 'system' || typeof first.content !== 'string')
       ctx.addIssue({ code: 'custom', message: 'leading system item' });
+    // Symmetric with the messages route: a transcript must carry a user turn.
+    if (!body.input.some((item) => 'role' in item && item.role === 'user'))
+      ctx.addIssue({ code: 'custom', message: 'missing user item' });
     const seen = new Set<string>();
     const answered = new Set<string>();
+    const itemIds = new Set<string>();
     for (const [i, item] of body.input.entries()) {
       if (i > 0 && 'role' in item && item.role === 'system')
         ctx.addIssue({ code: 'custom', message: 'extra system item' });
       if (!('type' in item)) continue;
       if (item.type === 'function_call') {
-        if (!seen.add(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
+        // Exactly one call and one output per call_id, and no repeated item
+        // ids. (Set.add returns the set, so dedupe with has/add.)
+        if (seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
+        else seen.add(item.call_id);
+        if (item.id !== undefined) {
+          if (itemIds.has(item.id))
+            ctx.addIssue({ code: 'custom', message: 'duplicate call id' });
+          else itemIds.add(item.id);
+        }
       } else if (item.type === 'function_call_output') {
         if (!seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'orphan output' });
+        else if (answered.has(item.call_id))
+          ctx.addIssue({ code: 'custom', message: 'duplicate output' });
         else answered.add(item.call_id);
       }
     }
@@ -234,11 +275,15 @@ const openaiAgentic = z
 
 // Same ambient-prompt rationale as scopedBody: the harness system text carries
 // checkout paths and repository instructions, so the gateway replaces it.
-function leaked(value: unknown): boolean {
+// Property names count too: a credential can hide in a tool-input or schema
+// key. Bounded depth fails closed instead of trusting pathological nesting.
+const LEAKED_DEPTH = 64;
+function leaked(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return SECRET.test(value);
-  if (Array.isArray(value)) return value.some(leaked);
+  if (depth > LEAKED_DEPTH) throw Error('unapproved context');
+  if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1));
   if (value !== null && typeof value === 'object')
-    return Object.values(value).some(leaked);
+    return Object.entries(value).some(([k, v]) => leaked(k, depth + 1) || leaked(v, depth + 1));
   return false;
 }
 export function agenticBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
@@ -249,7 +294,9 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
   else wire.system[0].text = system;
-  if (JSON.stringify(wire).length > 786432 || leaked(wire)) throw Error('unapproved context');
+  // The cap bounds what actually travels: UTF-8 bytes, not UTF-16 code units.
+  if (Buffer.byteLength(JSON.stringify(wire), 'utf8') > 786432 || leaked(wire))
+    throw Error('unapproved context');
   return { project, wire };
 }
 

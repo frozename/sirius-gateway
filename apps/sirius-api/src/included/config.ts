@@ -126,7 +126,13 @@ export function loadIncluded() {
     unique(hashes, c.tokenHash);
   }
   const providers = cfg.managedProviders;
-  return { providers, clients, manifestHash: digest(JSON.stringify({ providers, clients })) };
+  // `agentic` was added after the first rollout. Omitting the defaulted false
+  // value from the digest pre-image keeps unchanged schemaVersion-1 policies
+  // byte-identical to what main hashed, so existing grants keep matching.
+  const hashed = clients.map(({ agentic, ...client }) =>
+    agentic ? { ...client, agentic } : client,
+  );
+  return { providers, clients, manifestHash: digest(JSON.stringify({ providers, clients: hashed })) };
 }
 export type Client = ReturnType<typeof loadIncluded>['clients'][number];
 

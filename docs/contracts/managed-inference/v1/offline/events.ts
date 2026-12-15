@@ -1,15 +1,20 @@
+// Pre-existing phases pin their settlement figures (offline/joined.ts and
+// mini/rehearse.ts assert 2,500 nanos), so tool-free bodies keep the original
+// 10-in/3-out usage. Only the new client-side tool-loop phase, which sends
+// tools and pins no figure, uses the larger 100-in/20-out numbers.
+const toolLoop = (body: any) => Array.isArray(body.tools) && body.tools.length > 0;
 const usage = (body: any) => ({
-  input_tokens: 100,
+  input_tokens: toolLoop(body) ? 100 : 10,
   cache_read_input_tokens: 0,
   cache_creation_input_tokens: 0,
   output_tokens: 0,
 });
-const gptUsage = {
-  input_tokens: 100,
+const gptUsage = (body: any) => ({
+  input_tokens: toolLoop(body) ? 100 : 10,
   input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
-  output_tokens: 20,
-  total_tokens: 120,
-};
+  output_tokens: toolLoop(body) ? 20 : 3,
+  total_tokens: toolLoop(body) ? 120 : 13,
+});
 
 function messagesEvents(body: any) {
   const result = (body.messages as any[]).some(
@@ -49,7 +54,7 @@ function messagesEvents(body: any) {
     {
       type: 'message_delta',
       delta: { stop_reason: blocks ? 'tool_use' : 'end_turn' },
-      usage: { output_tokens: 20 },
+      usage: { output_tokens: toolLoop(body) ? 20 : 3 },
     },
     { type: 'message_stop' },
   ];
@@ -67,7 +72,6 @@ function responsesEvents(body: any) {
       ? [
           {
             type: 'response.output_item.added',
-            output_index: 0,
             item: {
               type: 'function_call',
               id: 'fc_fixture',
@@ -80,12 +84,10 @@ function responsesEvents(body: any) {
           {
             type: 'response.function_call_arguments.delta',
             item_id: 'fc_fixture',
-            output_index: 0,
             delta: arguments_,
           },
           {
             type: 'response.output_item.done',
-            output_index: 0,
             item: {
               type: 'function_call',
               id: 'fc_fixture',
@@ -99,14 +101,12 @@ function responsesEvents(body: any) {
       : [
           {
             type: 'response.output_item.added',
-            output_index: 0,
             item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] },
           },
           { type: 'response.content_part.added', part: { type: 'output_text', text: '' } },
           { type: 'response.output_text.delta', delta: 'APPROVED' },
           {
             type: 'response.output_item.done',
-            output_index: 0,
             item: {
               type: 'message',
               id: 'msg_1',
@@ -121,7 +121,7 @@ function responsesEvents(body: any) {
         id: 'resp_fixture',
         model: body.model,
         status: 'completed',
-        usage: gptUsage,
+        usage: gptUsage(body),
       },
     },
   ];

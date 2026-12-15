@@ -229,3 +229,138 @@ for (const route of ['responses', 'messages'] as const) {
     expect(() => run(wide)).toThrow();
   });
 }
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic secret scan covers object keys, not only values', async () => {
+    const o = route === 'responses';
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    // Secret-shaped property names, e.g. an AWS access key id used as a map key.
+    const key = 'AKIAABCDEFGHIJKLMNOP';
+    const keyed = structuredClone(t2);
+    if (o) {
+      keyed.tools[0].parameters = { type: 'object', properties: { [key]: { type: 'string' } } };
+    } else {
+      keyed.messages[1].content[0].input = { [key]: 'fixture.txt' };
+      keyed.tools[0].input_schema = { type: 'object', properties: { [key]: { type: 'string' } } };
+    }
+    expect(() => run(keyed)).toThrow();
+  });
+}
+
+test('agentic wire cap counts UTF-8 bytes, not UTF-16 units', async () => {
+  // 550k two-byte characters pass the old .length cap but exceed 768 KiB once
+  // serialized to UTF-8, which is what actually goes on the wire.
+  const wide = 'é'.repeat(50000);
+  const messages = Array.from({ length: 11 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: [{ type: 'text', text: wide }],
+  }));
+  const body = {
+    project: 'approved-project',
+    model: 'claude-haiku-5-5',
+    stream: true,
+    max_tokens: 4096,
+    system: [{ type: 'text', text: 'ambient' }],
+    messages,
+  };
+  const serialized = JSON.stringify(body);
+  expect(serialized.length).toBeLessThanOrEqual(786432);
+  expect(Buffer.byteLength(serialized, 'utf8')).toBeGreaterThan(786432);
+  expect(() => agenticBody('messages', body, ['approved-project'])).toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic leak scan fails closed on pathological nesting', async () => {
+    const t1 = await turn(route, 1);
+    let deep: unknown = 'fixture';
+    for (let i = 0; i < 128; i++) deep = { nested: deep };
+    const body = structuredClone(t1);
+    if (route === 'responses') body.tools[0].parameters = { type: 'object', properties: { deep } };
+    else body.tools[0].input_schema = { type: 'object', properties: { deep } };
+    expect(() => agenticBody(route, body, ['approved-project'])).toThrow();
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic schema rejects shapes upstream providers answer with 400', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    // Tool names must match the documented upstream grammar and length bound.
+    for (const name of ['bad name', 'bad.name', 'x'.repeat(65), '']) {
+      const body = structuredClone(t1);
+      body.tools[0].name = name;
+      expect(() => run(body)).toThrow();
+    }
+    // Call ids likewise; reject before reservation, not after a forwarded 400.
+    const call = structuredClone(t2);
+    if (o) {
+      const item = call.input.find((i: any) => i.type === 'function_call');
+      item.call_id = 'bad call id';
+      const output = call.input.find((i: any) => i.type === 'function_call_output');
+      output.call_id = 'bad call id';
+    } else {
+      call.messages[1].content[0].id = 'bad call id';
+      call.messages[2].content[0].tool_use_id = 'bad call id';
+    }
+    expect(() => run(call)).toThrow();
+    if (o) {
+      // function_call.arguments must parse as JSON.
+      const args = structuredClone(t2);
+      args.input.find((i: any) => i.type === 'function_call').arguments = 'not json';
+      expect(() => run(args)).toThrow();
+      // phase is an enum, not arbitrary text.
+      const phase = structuredClone(t2);
+      phase.input.splice(2, 0, {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'working' }],
+        phase: 'experimental',
+      });
+      expect(() => run(phase)).toThrow();
+      phase.input[2].phase = 'final_answer';
+      expect(() => run(phase)).not.toThrow();
+      // function_call ids must match the upstream grammar.
+      const id = structuredClone(t2);
+      id.input.find((i: any) => i.type === 'function_call').id = 'bad id!';
+      expect(() => run(id)).toThrow();
+    }
+  });
+}
+
+test('responses agentic requires at least one user item', async () => {
+  const t1 = await turn('responses', 1);
+  const noUser = {
+    ...structuredClone(t1),
+    input: [
+      t1.input[0],
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+    ],
+  };
+  expect(() => agenticBody('responses', noUser, ['approved-project'])).toThrow();
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic pairing is exactly one result per call', async () => {
+    const o = route === 'responses';
+    const t3 = await turn(route, 3);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    expect(() => run(t3)).not.toThrow();
+    if (o) {
+      const dup = structuredClone(t3);
+      dup.input.push(structuredClone(dup.input.at(-1)));
+      expect(() => run(dup)).toThrow();
+      const dupId = structuredClone(t3);
+      const calls = dupId.input.filter((i: any) => i.type === 'function_call');
+      calls[1].id = calls[0].id;
+      expect(() => run(dupId)).toThrow();
+    } else {
+      const dup = structuredClone(t3);
+      const last = dup.messages.at(-1);
+      last.content.push(structuredClone(last.content[0]));
+      expect(() => run(dup)).toThrow();
+    }
+  });
+}
