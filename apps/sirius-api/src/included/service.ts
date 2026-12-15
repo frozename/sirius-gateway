@@ -1,4 +1,4 @@
-import { scopedBody } from './scoped';
+import { agenticBody, scopedBody } from './scoped';
 import { Injectable } from '@nestjs/common';
 import { Ledger, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
@@ -168,7 +168,11 @@ export class IncludedService {
       const normalized = approvedBody(body);
       let approved;
       try {
-        approved = scoped ? scopedBody(route, normalized, client.projects!) : undefined;
+        approved = scoped
+          ? client.agentic
+            ? agenticBody(route, normalized, client.projects!)
+            : scopedBody(route, normalized, client.projects!)
+          : undefined;
       } catch {
         return refuse(403, 'unapproved_input');
       }

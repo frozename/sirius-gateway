@@ -109,7 +109,9 @@ export function prepare(model: string, body: unknown, client: Client) {
   const wire = { ...parsed, model, ...(openai ? { max_output_tokens: max } : {}) };
   return {
     wire: JSON.stringify(
-      client.classification === 'project-source' ? segmentScoped(model, wire) : wire,
+      client.classification === 'project-source' && !client.agentic
+        ? segmentScoped(model, wire)
+        : wire,
     ),
     max,
     stream: parsed.stream === true,
