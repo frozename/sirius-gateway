@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pollCosts } from './cost-poll';
+import { captureObservation, consumeObservation } from './grant-observation';
 
 const day = 86400000;
 // Fixture billing page: continuous daily buckets covering the requested window.
@@ -29,11 +30,6 @@ const billing = async (url: URL) => {
     JSON.stringify({ object: 'page', has_more: false, next_page: null, data: buckets }),
   );
 };
-// Exact observation file names grant-observation.ts writes beside the ledger.
-const acceptedName = (pool: string) =>
-  pool + '-' + 'a'.repeat(64) + '-' + crypto.randomUUID() + '.accepted';
-const outcomeName = (pool: string, suffix: 'checking' | 'rejected' | 'refused') =>
-  pool + '-' + crypto.randomUUID() + '.' + suffix;
 // Fixture analytics page for the anthropic pool of the dash-prefix pair.
 const anthropic = async () =>
   new Response(
@@ -72,45 +68,70 @@ function fixture(
         org: p.pool + '-org',
         lot: 'fixture-lot',
         revision: 1,
-        ...(p.excludedPrepaidNanos === undefined ? {} : { excludedPrepaidNanos: p.excludedPrepaidNanos }),
+        ...(p.excludedPrepaidNanos === undefined
+          ? {}
+          : { excludedPrepaidNanos: p.excludedPrepaidNanos }),
       }),
     ]);
-  mkdirSync(join(root, 'observations'));
+  // The real capture/consume functions require a private observations folder.
+  mkdirSync(join(root, 'observations'), { mode: 0o700 });
   return {
     root,
-    observe(
-      pool: string,
-      prepaidUSD: string,
-      observedAt: number,
-      name: string,
-      extra: Record<string, unknown> = {},
-    ) {
-      writeFileSync(
-        join(root, 'observations', name),
-        JSON.stringify({
-          pool,
-          org: pool + '-org',
-          lot: 'fixture-lot',
-          revision: 1,
-          prepaidUSD,
-          observedAt,
-          ...extra,
-        }),
-      );
-    },
+    dir: join(root, 'observations'),
     close() {
       db.close();
       rmSync(root, { recursive: true, force: true });
     },
   };
 }
+// Statement binding for the real capture/consume functions. Extra statement
+// fields are allowed; the schema reads the ones it needs.
+const context = (pool: string, over: Record<string, unknown> = {}) => ({
+  poolId: pool,
+  kind: 'openai',
+  org: pool + '-org',
+  lot: 'fixture-lot',
+  revision: 1,
+  observedAt: Date.now() - 10000,
+  grantNanos: '200000000000',
+  excludedPrepaidNanos: '250000000000',
+  manifestHash: 'a'.repeat(64),
+  expiresAt: Date.now() + 3 * 86400000,
+  evidenceUntil: Date.now() + 3600000,
+  ...over,
+});
+// Operator answers for captureObservation, in prompt order.
+const ask = (...answers: string[]) => {
+  const queue = [...answers];
+  return () => queue.shift() ?? null;
+};
+// Both writers stamp observedAt from Date.now(). Freeze the clock so a
+// fixture produces ordered or deliberately old readings deterministically.
+function clock(ageMs = 0) {
+  const real = Date.now;
+  const at = { value: real() - ageMs };
+  Date.now = () => at.value;
+  return {
+    advance(ms: number) {
+      at.value += ms;
+    },
+    restore() {
+      Date.now = real;
+    },
+  };
+}
 const key = () => 'fixture-key';
+const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
 test('a fresh accepted observation matching the excluded prepaid balance is ok without an alert', async () => {
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '250.00', Date.now(), acceptedName('pool-a'));
+    expect(
+      captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+    ).toBe(true);
+    expect(consumeObservation(f.dir, context('pool-a'), () => true)).toBe('refreshed');
+    expect(readdirSync(f.dir).filter((n) => n.endsWith('.accepted'))).toHaveLength(1);
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports).toContainEqual(
       expect.objectContaining({ poolId: 'pool-a', grant_vs_prepaid: 'ok' }),
@@ -123,12 +144,32 @@ test('a fresh accepted observation matching the excluded prepaid balance is ok w
   }
 });
 
-test('a prepaid drawdown drifts, alerts and exits 2', async () => {
+test('a fresh mismatched reading over an older matching one drifts, alerts and exits 2', async () => {
   const f = fixture();
   const previous = process.exitCode;
+  // Start a second ago: the records must stay fresh when the poll runs on
+  // the real clock, yet keep a deterministic order between them.
+  const c = clock(1000);
   try {
-    f.observe('pool-a', '240.00', Date.now() - 1000, outcomeName('pool-a', 'rejected'));
-    f.observe('pool-a', '230.00', Date.now(), acceptedName('pool-a'));
+    // Older reading: matches the excluded balance and is accepted. A verdict
+    // that preferred the older record would wrongly call this ok.
+    expect(
+      captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+    ).toBe(true);
+    expect(consumeObservation(f.dir, context('pool-a'), () => true)).toBe('refreshed');
+    // Newer reading: captured against a 240.00 excluded reference, then the
+    // statement moves to 250.00 and consume rejects the stale binding.
+    c.advance(10);
+    expect(
+      captureObservation(
+        f.dir,
+        context('pool-a', { excludedPrepaidNanos: '240000000000' }),
+        ask('read', '200.00', '200.00', '240.00', 'confirm'),
+      ),
+    ).toBe(true);
+    expect(
+      consumeObservation(f.dir, context('pool-a', { excludedPrepaidNanos: '250000000000' }), () => true),
+    ).toBe('rejected');
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports).toContainEqual(
       expect.objectContaining({ poolId: 'pool-a', grant_vs_prepaid: 'drift' }),
@@ -139,6 +180,7 @@ test('a prepaid drawdown drifts, alerts and exits 2', async () => {
     expect(process.exitCode).toBe(2);
     expect(readFileSync(join(f.root, 'costs.json'), 'utf8')).toContain('"drift"');
   } finally {
+    c.restore();
     process.exitCode = previous;
     f.close();
   }
@@ -148,7 +190,14 @@ test('a stale matching observation is unknown, never ok', async () => {
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '250.00', Date.now() - 900001, acceptedName('pool-a'));
+    const c = clock(900001);
+    try {
+      expect(
+        captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+      ).toBe(true);
+    } finally {
+      c.restore();
+    }
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports[0]).toMatchObject({ poolId: 'pool-a', grant_vs_prepaid: 'unknown' });
     expect(report.alerts).toBeUndefined();
@@ -165,7 +214,14 @@ test('the freshness window widens through the environment', async () => {
   const window = process.env.SIRIUS_COST_POLL_MAX_AGE_MS;
   try {
     process.env.SIRIUS_COST_POLL_MAX_AGE_MS = '3600000';
-    f.observe('pool-a', '250.00', Date.now() - 900001, acceptedName('pool-a'));
+    const c = clock(900001);
+    try {
+      expect(
+        captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+      ).toBe(true);
+    } finally {
+      c.restore();
+    }
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports[0]).toMatchObject({ poolId: 'pool-a', grant_vs_prepaid: 'ok' });
     expect(report.alerts).toBeUndefined();
@@ -178,16 +234,13 @@ test('the freshness window widens through the environment', async () => {
   }
 });
 
-test('an observation bound to another pool, org, lot or revision is unknown', async () => {
-  for (const extra of [
-    { pool: 'pool-a-b' },
-    { org: 'other-org' },
-    { lot: 'other-lot' },
-    { revision: 2 },
-  ]) {
+test('an observation bound to another org, lot or revision is unknown', async () => {
+  for (const over of [{ org: 'other-org' }, { lot: 'older-lot' }, { revision: 2 }]) {
     const f = fixture();
     try {
-      f.observe('pool-a', '250.00', Date.now(), acceptedName('pool-a'), extra);
+      expect(
+        captureObservation(f.dir, context('pool-a', over), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+      ).toBe(true);
       const report = await pollCosts(f.root, key, billing);
       expect(report.reports[0]).toMatchObject({
         poolId: 'pool-a',
@@ -200,29 +253,87 @@ test('an observation bound to another pool, org, lot or revision is unknown', as
   }
 });
 
-test('a fresh mismatched refused or rejected reading drifts and alerts', async () => {
+test('a record missing org, lot or revision is unknown', async () => {
+  for (const field of ['org', 'lot', 'revision']) {
+    const f = fixture();
+    try {
+      expect(
+        captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+      ).toBe(true);
+      // A reading without the binding field cannot prove its own lot.
+      const path = join(f.dir, 'pool-a.json');
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      delete record[field];
+      writeFileSync(path, JSON.stringify(record));
+      const report = await pollCosts(f.root, key, billing);
+      expect(report.reports[0]).toMatchObject({
+        poolId: 'pool-a',
+        grant_vs_prepaid: 'unknown',
+      });
+      expect(report.alerts).toBeUndefined();
+    } finally {
+      f.close();
+    }
+  }
+});
+
+test('a capture-time prepaid mismatch is kept as a refused reading and drifts', async () => {
+  const f = fixture();
   const previous = process.exitCode;
   try {
-    for (const suffix of ['refused', 'rejected'] as const) {
-      const f = fixture();
-      try {
-        f.observe('pool-a', '240.00', Date.now(), outcomeName('pool-a', suffix));
-        const report = await pollCosts(f.root, key, billing);
-        expect(report.reports[0]).toMatchObject({
-          poolId: 'pool-a',
-          grant_vs_prepaid: 'drift',
-        });
-        expect(report.alerts).toEqual([
-          { pool: 'pool-a', kind: 'openai', signal: 'grant_vs_prepaid', at: report.at },
-        ]);
-        expect(process.exitCode).toBe(2);
-      } finally {
-        process.exitCode = previous;
-        f.close();
-      }
-    }
+    // The operator read 240.00 of purchased balance against a 250.00
+    // excluded reference; capture refuses and keeps the real reading.
+    expect(captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '240.00'))).toBe(false);
+    expect(
+      readdirSync(f.dir).filter((n) => new RegExp('^pool-a-' + uuid + '\\.refused$').test(n)),
+    ).toHaveLength(1);
+    const report = await pollCosts(f.root, key, billing);
+    expect(report.reports[0]).toMatchObject({
+      poolId: 'pool-a',
+      grant_vs_prepaid: 'drift',
+    });
+    expect(report.alerts).toEqual([
+      { pool: 'pool-a', kind: 'openai', signal: 'grant_vs_prepaid', at: report.at },
+    ]);
+    expect(process.exitCode).toBe(2);
   } finally {
     process.exitCode = previous;
+    f.close();
+  }
+});
+
+test('a real consume-time rejection with a fresh same-lot mismatch drifts and alerts', async () => {
+  const f = fixture();
+  const previous = process.exitCode;
+  try {
+    // Capture against the then-current 240.00 excluded reference, then the
+    // statement moves to 250.00: consume rejects the stale binding and
+    // leaves the real <pool>-<uuid>.checking.rejected record beside it.
+    expect(
+      captureObservation(
+        f.dir,
+        context('pool-a', { excludedPrepaidNanos: '240000000000' }),
+        ask('read', '200.00', '200.00', '240.00', 'confirm'),
+      ),
+    ).toBe(true);
+    expect(
+      consumeObservation(f.dir, context('pool-a', { excludedPrepaidNanos: '250000000000' }), () => true),
+    ).toBe('rejected');
+    const names = readdirSync(f.dir).filter((n) => n.endsWith('.checking.rejected'));
+    expect(names).toHaveLength(1);
+    expect(names[0]).toMatch(new RegExp('^pool-a-' + uuid + '\\.checking\\.rejected$'));
+    const report = await pollCosts(f.root, key, billing);
+    expect(report.reports[0]).toMatchObject({
+      poolId: 'pool-a',
+      grant_vs_prepaid: 'drift',
+    });
+    expect(report.alerts).toEqual([
+      { pool: 'pool-a', kind: 'openai', signal: 'grant_vs_prepaid', at: report.at },
+    ]);
+    expect(process.exitCode).toBe(2);
+  } finally {
+    process.exitCode = previous;
+    f.close();
   }
 });
 
@@ -230,7 +341,12 @@ test('a stale mismatched reading cannot drift', async () => {
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '240.00', Date.now() - 900001, outcomeName('pool-a', 'refused'));
+    const c = clock(900001);
+    try {
+      expect(captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '240.00'))).toBe(false);
+    } finally {
+      c.restore();
+    }
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports[0]).toMatchObject({
       poolId: 'pool-a',
@@ -244,11 +360,23 @@ test('a stale mismatched reading cannot drift', async () => {
   }
 });
 
-test('a checking file never feeds the verdict', async () => {
+test('an in-flight checking claim never feeds the verdict', async () => {
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '240.00', Date.now(), outcomeName('pool-a', 'checking'));
+    // The claim only survives a crash between the two renames inside
+    // consumeObservation, so no call leaves one behind; plant it directly.
+    writeFileSync(
+      join(f.dir, 'pool-a-' + crypto.randomUUID() + '.checking'),
+      JSON.stringify({
+        pool: 'pool-a',
+        org: 'pool-a-org',
+        lot: 'fixture-lot',
+        revision: 1,
+        prepaidUSD: '240.00',
+        observedAt: Date.now(),
+      }),
+    );
     const report = await pollCosts(f.root, key, billing);
     expect(report.reports[0]).toMatchObject({
       poolId: 'pool-a',
@@ -265,13 +393,37 @@ test('a checking file never feeds the verdict', async () => {
 test('pool ids sharing a dash prefix keep their own observations', async () => {
   const previous = process.exitCode;
   try {
-    // The neighbour's mismatched files must not drift pool-a, and its pending
-    // file must not be mistaken for pool-a's own pending reading.
+    // The neighbour's mismatched files must not drift pool-a, and its
+    // readings must not be mistaken for pool-a's own.
     const mixed = fixture(both);
     try {
-      mixed.observe('pool-a', '250.00', Date.now(), acceptedName('pool-a'));
-      mixed.observe('pool-a-b', '240.00', Date.now(), outcomeName('pool-a-b', 'refused'));
-      mixed.observe('pool-a-b', '240.00', Date.now() - 1, 'pool-a-b.json');
+      expect(
+        captureObservation(mixed.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+      ).toBe(true);
+      expect(consumeObservation(mixed.dir, context('pool-a'), () => true)).toBe('refreshed');
+      // pool-a-b keeps its pending 250.00 reading and a newer mismatched
+      // 240.00 capture refusal; the neighbour alone drifts. The clock starts
+      // a second back so both records stay fresh on the real poll clock.
+      const c = clock(1000);
+      try {
+        expect(
+          captureObservation(
+            mixed.dir,
+            context('pool-a-b', { kind: 'anthropic' }),
+            ask('read', '200.00', '200.00', '250.00', 'confirm'),
+          ),
+        ).toBe(true);
+        c.advance(10);
+        expect(
+          captureObservation(
+            mixed.dir,
+            context('pool-a-b', { kind: 'anthropic' }),
+            ask('read', '200.00', '200.00', '240.00'),
+          ),
+        ).toBe(false);
+      } finally {
+        c.restore();
+      }
       const report = await pollCosts(mixed.root, key, bothRead);
       expect(report.reports).toContainEqual(
         expect.objectContaining({ poolId: 'pool-a', grant_vs_prepaid: 'ok' }),
@@ -284,13 +436,19 @@ test('pool ids sharing a dash prefix keep their own observations', async () => {
       ]);
       expect(process.exitCode).toBe(2);
     } finally {
-      process.exitCode = previous;
       mixed.close();
     }
     // A lone pool must not adopt the neighbour's matching observation as ok.
     const bare = fixture(both);
     try {
-      bare.observe('pool-a-b', '250.00', Date.now(), acceptedName('pool-a-b'));
+      expect(
+        captureObservation(
+          bare.dir,
+          context('pool-a-b', { kind: 'anthropic' }),
+          ask('read', '200.00', '200.00', '250.00', 'confirm'),
+        ),
+      ).toBe(true);
+      expect(consumeObservation(bare.dir, context('pool-a-b', { kind: 'anthropic' }), () => true)).toBe('refreshed');
       const report = await pollCosts(bare.root, key, bothRead);
       expect(report.reports).toContainEqual(
         expect.objectContaining({ poolId: 'pool-a', grant_vs_prepaid: 'unknown' }),
@@ -312,7 +470,10 @@ test('a missing billing credential leaves the verdict unknown, never ok', async 
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '250.00', Date.now(), acceptedName('pool-a'));
+    expect(
+      captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+    ).toBe(true);
+    expect(consumeObservation(f.dir, context('pool-a'), () => true)).toBe('refreshed');
     const report = await pollCosts(
       f.root,
       () => {
@@ -338,7 +499,10 @@ test('a billing API error leaves the verdict unknown, never ok', async () => {
   const f = fixture();
   const previous = process.exitCode;
   try {
-    f.observe('pool-a', '250.00', Date.now(), acceptedName('pool-a'));
+    expect(
+      captureObservation(f.dir, context('pool-a'), ask('read', '200.00', '200.00', '250.00', 'confirm')),
+    ).toBe(true);
+    expect(consumeObservation(f.dir, context('pool-a'), () => true)).toBe('refreshed');
     const report = await pollCosts(f.root, key, async () => {
       throw Error('cost report unavailable');
     });
@@ -361,12 +525,14 @@ test('a pool without a prepaid reference or observation stays unknown', async ()
   try {
     const withoutPrepaid = fixture([{ pool: 'pool-a' }]);
     try {
-      withoutPrepaid.observe(
-        'pool-a',
-        '250.00',
-        Date.now(),
-        acceptedName('pool-a'),
-      );
+      expect(
+        captureObservation(
+          withoutPrepaid.dir,
+          context('pool-a'),
+          ask('read', '200.00', '200.00', '250.00', 'confirm'),
+        ),
+      ).toBe(true);
+      expect(consumeObservation(withoutPrepaid.dir, context('pool-a'), () => true)).toBe('refreshed');
       const report = await pollCosts(withoutPrepaid.root, key, billing);
       expect(report.reports[0]).toMatchObject({ grant_vs_prepaid: 'unknown' });
       expect(report.alerts).toBeUndefined();

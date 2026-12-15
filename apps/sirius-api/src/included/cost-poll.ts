@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite';
 import { lstatSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { collectCosts } from './cost-report';
+import { outcomeOf } from './grant-observation';
 
 const usd = /^(0|[1-9]\d{0,6})\.\d{2}$/;
 const toNanos = (value: string) => String(BigInt(value.replace('.', '')) * 10000000n);
@@ -14,27 +15,15 @@ function observationMaxAgeMs() {
   const value = Number(process.env.SIRIUS_COST_POLL_MAX_AGE_MS);
   return Number.isSafeInteger(value) && value > 0 ? value : REPORT_INTERVAL_MS;
 }
-const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-// Exact names grant-observation.ts writes beside the ledger: the outcomes
-// <pool>-<uuid>.rejected and <pool>-<uuid>.refused and the accepted
-// <pool>-<sha256>-<uuid>.accepted. The in-flight <pool>-<uuid>.checking is
-// deliberately not eligible. Pool ids may contain '-', so the whole name has
-// to match; a prefix never proves ownership.
-const outcomeNames = (pool: string) =>
-  new RegExp(
-    '^' +
-      pool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
-      '-(?:(?:' +
-      uuid +
-      ')\\.(?:rejected|refused)|(?:[a-f0-9]{64}-(?:' +
-      uuid +
-      ')\\.accepted))$',
-  );
 // Latest prepaid reading for the pool that is fresh and bound to the current
 // statement. Read-only; missing, unreadable, unparsable, stale or wrongly
-// bound files contribute nothing and leave the verdict unknown. 'accepted'
-// covers the pending <pool>.json and the validated .accepted file; 'refused'
-// marks .rejected/.refused records, which only ever signal drift.
+// bound files contribute nothing and leave the verdict unknown. Only the
+// records outcomeOf() recognizes beside the pending <pool>.json are
+// eligible: the in-flight .checking claim is deliberately not. A reading
+// counts only when its org, lot and revision are present and equal to the
+// pool's own; a missing field is no match. 'accepted' covers the pending
+// file and the validated .accepted record; rejected and refused records only
+// ever signal drift.
 function observedPrepaid(
   state: string,
   pool: string,
@@ -49,21 +38,18 @@ function observedPrepaid(
   } catch {
     return null;
   }
-  const outcomes = outcomeNames(pool);
   for (const name of names) {
     const pending = name === pool + '.json';
-    if (!pending && !outcomes.test(name)) continue;
-    const accepted = pending || name.endsWith('.accepted');
+    const outcome = pending ? 'pending' : outcomeOf(pool, name);
+    if (!pending && outcome === null) continue;
+    const accepted = pending || outcome === 'accepted';
     try {
       const o = JSON.parse(readFileSync(join(state, 'observations', name), 'utf8'));
       if (typeof o?.prepaidUSD !== 'string' || !usd.test(o.prepaidUSD)) continue;
       if (typeof o.observedAt !== 'number' || !Number.isSafeInteger(o.observedAt)) continue;
       if (o.observedAt > now || now - o.observedAt > maxAge) continue;
       if (o.pool !== pool) continue;
-      if (o.org !== undefined && bound.org !== null && o.org !== bound.org) continue;
-      if (o.lot !== undefined && bound.lot !== null && o.lot !== bound.lot) continue;
-      if (o.revision !== undefined && bound.revision !== null && o.revision !== bound.revision)
-        continue;
+      if (o.org !== bound.org || o.lot !== bound.lot || o.revision !== bound.revision) continue;
       if (
         !best ||
         o.observedAt > best.at ||

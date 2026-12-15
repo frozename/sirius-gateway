@@ -43,6 +43,40 @@ const binding = z.object({
   evidenceUntil: z.int().positive(),
 });
 type Binding = z.infer<typeof binding>;
+const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const proofHash = '[a-f0-9]{64}';
+// The exact record names this module leaves beside the pending <pool>.json.
+// consumeObservation claims it as <pool>-<uuid>.checking and keeps that name
+// when the reading fails validation (<pool>-<uuid>.checking.rejected); a
+// validated record is renamed with its sha256 proof to
+// <pool>-<sha256>-<uuid>.accepted, or .refused when the ledger refuses it.
+// A capture-time prepaid mismatch is kept as <pool>-<uuid>.refused. The
+// advisory cost poll classifies directory entries through this matcher, in
+// the module that writes them, so the two can never drift apart.
+export function outcomeOf(
+  pool: string,
+  name: string,
+): 'accepted' | 'refused' | 'rejected' | null {
+  const outcome = new RegExp(
+    '^' +
+      pool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
+      '-(?:' +
+      uuid +
+      '\\.checking\\.rejected|' +
+      proofHash +
+      '-' +
+      uuid +
+      '\\.(?:accepted|refused)|' +
+      uuid +
+      '\\.refused)$',
+  );
+  if (!outcome.test(name)) return null;
+  return name.endsWith('.accepted')
+    ? 'accepted'
+    : name.endsWith('.rejected')
+      ? 'rejected'
+      : 'refused';
+}
 function privateFolder(dir: string) {
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0)
@@ -165,28 +199,35 @@ export function captureObservation(
     // Keep the refused reading beside the ledger so the advisory cost poll
     // sees the mismatch as a drift signal. This never reaches admission,
     // reservation or settlement and the ledger stays read-only.
-    writeFileSync(
-      join(dir, g.poolId + '-' + randomUUID() + '.refused'),
-      JSON.stringify(
-        observation.parse({
-          pool: g.poolId,
-          kind,
-          org: g.org,
-          lot: g.lot,
-          revision: g.revision,
-          source,
-          observedAt,
-          remainingUSD,
-          grantUSD,
-          prepaidUSD,
-          autoRecharge: false,
-          exclusive: true,
-          pricesConfirmed: true,
-          expiryConfirmed: true,
-        }),
-      ) + '\n',
-      { flag: 'wx', mode: 0o600 },
-    );
+    try {
+      writeFileSync(
+        join(dir, g.poolId + '-' + randomUUID() + '.refused'),
+        JSON.stringify(
+          observation.parse({
+            pool: g.poolId,
+            kind,
+            org: g.org,
+            lot: g.lot,
+            revision: g.revision,
+            source,
+            observedAt,
+            remainingUSD,
+            grantUSD,
+            prepaidUSD,
+            autoRecharge: false,
+            exclusive: true,
+            pricesConfirmed: true,
+            expiryConfirmed: true,
+          }),
+        ) + '\n',
+        { flag: 'wx', mode: 0o600 },
+      );
+    } catch {
+      // A failed record write must not abort the --observe loop over the
+      // remaining pools; the operator simply sees this pool skipped.
+      console.error(g.poolId, 'refused reading could not be kept');
+      return false;
+    }
     return false;
   }
   if (toNanos(grantUSD) !== g.grantNanos || BigInt(toNanos(remainingUSD)) > BigInt(g.grantNanos))
