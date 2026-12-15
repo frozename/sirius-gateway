@@ -25,6 +25,15 @@ import { Ledger } from '@sirius/policy/credits/ledger';
 import { loadIncluded, digest } from '../included/config';
 import { IncludedService } from '../included/service';
 
+// audit() returns a union with an unregistered variant; the pools below are
+// registered by construction, so narrow once here instead of at each site.
+const auditOf = (db: Ledger, pool: string) => {
+  const { state, openAttempts, heldNanos, spentNanos } = db.audit(pool);
+  if (openAttempts === undefined || heldNanos === undefined || spentNanos === undefined)
+    throw Error('unregistered pool ' + pool);
+  return { state, openAttempts, heldNanos, spentNanos };
+};
+
 test('real Nest ingress binds an approved payload and holds uncertain charges across retries', async () => {
   const app = await createE2eApp();
   const dir = mkdtempSync(tmpdir() + '/sirius-');
@@ -243,7 +252,7 @@ test('real Nest ingress binds an approved payload and holds uncertain charges ac
   }
 });
 
-import { cost } from '@sirius/policy/credits/pricing';
+import { bound, cost } from '@sirius/policy/credits/pricing';
 import { fake } from '../../../../docs/contracts/managed-inference/v1/offline/events';
 
 test('project-source agentic seats settle a streamed tool loop; plain seats stay single-turn', async () => {
@@ -421,6 +430,8 @@ test('project-source agentic seats settle a streamed tool loop; plain seats stay
             ),
           ),
       });
+      const pool = o ? 'review-a' : 'review-b';
+      const before = auditOf(db, pool);
       const res = await svc.handle(
         route,
         o ? agentO : agentA,
@@ -475,6 +486,12 @@ test('project-source agentic seats settle a streamed tool loop; plain seats stay
       );
       const first = await reader.read();
       expect(new TextDecoder().decode(first.value)).toContain(o ? 'function_call' : 'tool_use');
+      // Contract: tool-call frames stream before settlement, exactly as text
+      // frames do. The client already holds the frame while the ledger still
+      // shows the attempt open at the worst-case cap: settlement has not run.
+      const inflight = auditOf(db, pool);
+      expect(inflight.openAttempts).toBe(1);
+      expect(inflight.heldNanos).toBe(String(bound(o ? 'gpt-6-luna' : 'claude-haiku-5-5', 4096)));
       ctrl.enqueue(
         sse(
           o
@@ -508,6 +525,17 @@ test('project-source agentic seats settle a streamed tool loop; plain seats stay
       ctrl.close();
       const flushed = new TextDecoder().decode((await pendingRead).value);
       expect(flushed).toContain(o ? 'response.completed' : 'message_stop');
+      // The withheld terminal chunk was released only after settlement was
+      // recorded: the hold converted to spend.
+      const settled = auditOf(db, pool);
+      expect(settled.openAttempts).toBe(0);
+      expect(settled.heldNanos).toBe('0');
+      expect(settled.spentNanos).toBe(
+        String(
+          BigInt(before.spentNanos) +
+            cost(o ? 'gpt-6-luna' : 'claude-haiku-5-5', o ? gptUsage : claudeUsage),
+        ),
+      );
       const capacity = (await send('capacity', undefined, o ? agentO : agentA)).json().resources;
       expect(capacity).toHaveLength(1);
       expect(capacity[0].freeSlots).toBe(1);
@@ -540,6 +568,167 @@ test('project-source agentic seats settle a streamed tool loop; plain seats stay
     ]);
     expect(() => loadIncluded()).toThrow();
     expect((await send('messages', m1)).statusCode).toBe(503);
+  } finally {
+    db.close();
+    for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
+    Object.assign(process.env, old);
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a secret-shaped tool result is refused at ingress before any reservation', async () => {
+  const app = await createE2eApp();
+  const dir = mkdtempSync(tmpdir() + '/sirius-');
+  const old = { ...process.env };
+  const agentA = crypto.randomUUID(),
+    agentO = crypto.randomUUID();
+  const path = dir + '/inventory.yaml';
+  const vector = readFileSync(
+    resolve(import.meta.dir, '../../../../docs/contracts/managed-inference/v1/disabled.yaml'),
+    'utf8',
+  );
+  const fixture = (name: string) =>
+    Bun.file(
+      resolve(
+        import.meta.dir,
+        '../../../../docs/contracts/managed-inference/v1/offline/fixtures/' + name,
+      ),
+    ).json();
+  const [m2, o2] = await Promise.all([
+    fixture('agentic-messages-turn2.json'),
+    fixture('agentic-responses-turn2.json'),
+  ]);
+  const db = new Ledger(dir + '/ledger', true);
+  try {
+    Object.assign(process.env, {
+      LLAMACTL_PROVIDERS_FILE: path,
+      SIRIUS_INCLUDED_ENABLE: '1',
+      SIRIUS_INCLUDED_POLICY: dir + '/policy',
+      SIRIUS_INCLUDED_DB: dir + '/ledger',
+      SIRIUS_INCLUDED_O: crypto.randomUUID(),
+      SIRIUS_INCLUDED_A: crypto.randomUUID(),
+      SIRIUS_INCLUDED_STATUS_TOKEN: crypto.randomUUID(),
+    });
+    writeFileSync(path, vector.replaceAll('DISABLED', 'CONSERVATIVE_INCLUDED_ONLY'));
+    writeFileSync(
+      dir + '/policy',
+      JSON.stringify({
+        schemaVersion: 1,
+        clients: [
+          {
+            name: 'agent-a',
+            classification: 'project-source',
+            tokenHash: digest(agentA),
+            projects: ['approved-project'],
+            aliases: ['anthropic-fast'],
+            limitNanos: '9000000000',
+            maxOutput: 4096,
+            approvals: [],
+            agentic: true,
+            allowFunctions: true,
+          },
+          {
+            name: 'agent-o',
+            classification: 'project-source',
+            tokenHash: digest(agentO),
+            projects: ['approved-project'],
+            aliases: ['openai-fast'],
+            limitNanos: '9000000000',
+            maxOutput: 4096,
+            approvals: [],
+            agentic: true,
+            allowFunctions: true,
+          },
+        ],
+      }),
+    );
+    const server = app.getHttpAdapter().getInstance();
+    const send = (route: string, payload: unknown, auth: string) =>
+      server.inject({
+        method: 'POST',
+        url: '/included/v1/' + route,
+        headers: { authorization: 'Bearer ' + auth },
+        payload,
+      });
+    const calls: string[] = [];
+    Object.assign(app.get(IncludedService), {
+      send: async (url: string, init: RequestInit) => {
+        calls.push(url);
+        return fake(JSON.parse(String(init.body)));
+      },
+    });
+    const config = loadIncluded();
+    const now = Date.now();
+    for (const p of config.providers) {
+      expect(
+        db.importGrant({
+          credentialHash: digest(process.env[p.apiKeyRef.slice(1)]!),
+          poolId: p.poolId,
+          kind: p.kind,
+          org: 'org',
+          lot: 'december',
+          generation: 1,
+          revision: 1,
+          issuedAt: now - 1000,
+          observedAt: now,
+          expiresAt: now + 86400000,
+          evidenceUntil: now + 3600000,
+          grantNanos: '10000000000',
+          remainingNanos: '10000000000',
+          limitNanos: '9000000000',
+          marginNanos: '5010000000',
+          externalNanos: '0',
+          proof: 'b'.repeat(64),
+          manifestHash: config.manifestHash,
+          isolated: true,
+          noPaidLiability: true,
+          autoRecharge: false,
+          noPurchasedFunds: true,
+          exclusive: true,
+          pricesConfirmed: true,
+        }),
+      ).toBe(true);
+      expect(
+        db.authorizeConservative(p.poolId, {
+          revision: 1,
+          manifestHash: config.manifestHash,
+          proof: 'b'.repeat(64),
+        }),
+      ).toBe(true);
+    }
+    // Both tampered bodies are otherwise schema-valid; only the secret scan
+    // can refuse them.
+    const leakyMessages = structuredClone(m2);
+    leakyMessages.messages.at(-1).content[0].content = 'api_key = "ak123456789"';
+    const leakyResponses = structuredClone(o2);
+    leakyResponses.input.at(-1).output = 'api_key = "ak123456789"';
+    for (const [route, body, auth] of [
+      ['messages', leakyMessages, agentA],
+      ['responses', leakyResponses, agentO],
+    ] as const) {
+      const res = await send(route, body, auth);
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('unapproved_input');
+    }
+    // The scan runs before reserve(): the refusals left zero open attempts
+    // and zero hold, and never reached the upstream transport.
+    expect(calls).toHaveLength(0);
+    for (const pool of ['review-a', 'review-b']) {
+      const audit = auditOf(db, pool);
+      expect(audit.openAttempts).toBe(0);
+      expect(audit.heldNanos).toBe('0');
+    }
+    // The same bodies without the secret are admitted, so the 403 above is
+    // the scan and not a grammar or approval failure.
+    expect((await send('messages', m2, agentA)).statusCode).toBe(200);
+    expect((await send('responses', o2, agentO)).statusCode).toBe(200);
+    expect(calls).toHaveLength(2);
+    for (const pool of ['review-a', 'review-b']) {
+      const audit = auditOf(db, pool);
+      expect(audit.openAttempts).toBe(0);
+      expect(audit.heldNanos).toBe('0');
+    }
   } finally {
     db.close();
     for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];

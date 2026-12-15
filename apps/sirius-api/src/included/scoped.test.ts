@@ -134,6 +134,7 @@ interface FixtureItem {
   name?: string;
   call_id?: string;
   tool_use_id?: string;
+  cache_control?: unknown;
   arguments?: string;
   status?: string;
   phase?: string;
@@ -176,6 +177,91 @@ for (const route of ['responses', 'messages'] as const) {
     }
   });
 }
+
+test('captured deployed-client traffic trips no refusal and exercises every accepted extension', async () => {
+  // The fail-closed assumptions are checked against bodies captured from the
+  // deployed Pi runtime: a legitimate captured body must never trip a
+  // refusal, and the optional fields the schema accepts must actually occur
+  // in captured traffic, or the allowlist would be guessing at the client.
+  // The grammars mirror scoped.ts.
+  const anthropicId = /^[A-Za-z0-9_-]{1,64}$/;
+  const anthropicName = /^[A-Za-z0-9_-]{1,128}$/;
+  const openaiToken = /^[A-Za-z0-9_-]{1,64}$/;
+  for (const n of [1, 2, 3]) {
+    const m = await turn('messages', n);
+    // Top-level thinking/metadata/cache_control are refused and never appear
+    // in captured traffic.
+    for (const key of ['thinking', 'metadata', 'cache_control', 'betas'])
+      expect(key in m).toBe(false);
+    let cached = 0,
+      eager = 0,
+      results = 0;
+    for (const tool of m.tools) {
+      expect(String(tool.name)).toMatch(anthropicName);
+      expect((tool.input_schema as { type?: string }).type).toBe('object');
+      if (tool.eager_input_streaming === true) eager++;
+    }
+    for (const msg of m.messages)
+      for (const b of msg.content) {
+        if (b.type === 'text') {
+          if (b.cache_control) cached++;
+        } else if (b.type === 'tool_use') {
+          expect(String(b.id)).toMatch(anthropicId);
+          expect(String(b.name)).toMatch(anthropicName);
+        } else if (b.type === 'tool_result') {
+          results++;
+          expect(String(b.tool_use_id)).toMatch(anthropicId);
+          if (b.cache_control) cached++;
+        } else throw Error('unexpected block type ' + String(b.type));
+      }
+    // Per-block cache_control and tool eager_input_streaming are accepted
+    // precisely because the deployed client sends them.
+    expect(eager).toBe(m.tools.length);
+    expect(cached).toBeGreaterThan(0);
+    if (n > 1) expect(results).toBeGreaterThan(0);
+    expect(() => agenticBody('messages', m, ['approved-project'])).not.toThrow();
+  }
+  for (const n of [1, 2, 3]) {
+    const o = await turn('responses', n);
+    for (const key of [
+      'thinking',
+      'metadata',
+      'cache_control',
+      'betas',
+      'reasoning',
+      'include',
+      'tool_choice',
+    ])
+      expect(key in o).toBe(false);
+    let calls = 0;
+    for (const tool of o.tools) {
+      expect(String(tool.type)).toBe('function');
+      expect(String(tool.name)).toMatch(openaiToken);
+      expect((tool.parameters as { type?: string }).type).toBe('object');
+    }
+    for (const item of o.input) {
+      // reasoning/thinking items are refused and never appear.
+      expect(item.type !== 'reasoning' && item.type !== 'thinking').toBe(true);
+      if (item.type === 'function_call') {
+        calls++;
+        expect(String(item.id)).toMatch(/^fc_[A-Za-z0-9_-]{1,61}$/);
+        expect(String(item.call_id)).toMatch(openaiToken);
+        expect(String(item.name)).toMatch(openaiToken);
+        // The empty-argument refusal never touches captured traffic: every
+        // replayed argument is a non-empty JSON object.
+        expect(typeof item.arguments).toBe('string');
+        const parsed: unknown = JSON.parse(item.arguments as string);
+        expect(typeof parsed).toBe('object');
+        expect(parsed).not.toBeNull();
+        expect(Array.isArray(parsed)).toBe(false);
+      } else if (item.type === 'function_call_output') {
+        expect(String(item.call_id)).toMatch(openaiToken);
+      }
+    }
+    if (n > 1) expect(calls).toBeGreaterThan(0);
+    expect(() => agenticBody('responses', o, ['approved-project'])).not.toThrow();
+  }
+});
 
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' agentic seat still refuses hosted tools, secrets, oversize and drift', async () => {
