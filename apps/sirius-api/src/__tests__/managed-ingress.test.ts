@@ -243,6 +243,312 @@ test('real Nest ingress binds an approved payload and holds uncertain charges ac
   }
 });
 
+import { cost } from '@sirius/policy/credits/pricing';
+import { fake } from '../../../../docs/contracts/managed-inference/v1/offline/events';
+
+test('project-source agentic seats settle a streamed tool loop; plain seats stay single-turn', async () => {
+  const app = await createE2eApp();
+  const dir = mkdtempSync(tmpdir() + '/sirius-');
+  const old = { ...process.env };
+  const agentA = crypto.randomUUID(),
+    agentO = crypto.randomUUID(),
+    plain = crypto.randomUUID(),
+    admin = crypto.randomUUID(),
+    upstream = crypto.randomUUID();
+  const path = dir + '/inventory.yaml';
+  const vector = readFileSync(
+    resolve(import.meta.dir, '../../../../docs/contracts/managed-inference/v1/disabled.yaml'),
+    'utf8',
+  );
+  const fixture = (name: string) =>
+    Bun.file(
+      resolve(
+        import.meta.dir,
+        '../../../../docs/contracts/managed-inference/v1/offline/fixtures/' + name,
+      ),
+    ).json();
+  const [m1, m2, m3, o1, o2, o3] = await Promise.all([
+    fixture('agentic-messages-turn1.json'),
+    fixture('agentic-messages-turn2.json'),
+    fixture('agentic-messages-turn3.json'),
+    fixture('agentic-responses-turn1.json'),
+    fixture('agentic-responses-turn2.json'),
+    fixture('agentic-responses-turn3.json'),
+  ]);
+  const db = new Ledger(dir + '/ledger', true);
+  const policy = (clients: unknown[]) =>
+    writeFileSync(dir + '/policy', JSON.stringify({ schemaVersion: 1, clients }));
+  const client = (name: string, token: string, alias: string, extra = {}) => ({
+    name,
+    classification: 'project-source',
+    tokenHash: digest(token),
+    projects: ['approved-project'],
+    aliases: [alias],
+    limitNanos: '9000000000',
+    maxOutput: 4096,
+    approvals: [],
+    ...extra,
+  });
+  try {
+    Object.assign(process.env, {
+      LLAMACTL_PROVIDERS_FILE: path,
+      SIRIUS_INCLUDED_ENABLE: '1',
+      SIRIUS_INCLUDED_POLICY: dir + '/policy',
+      SIRIUS_INCLUDED_DB: dir + '/ledger',
+      SIRIUS_INCLUDED_O: upstream,
+      SIRIUS_INCLUDED_A: crypto.randomUUID(),
+      SIRIUS_INCLUDED_STATUS_TOKEN: admin,
+    });
+    writeFileSync(path, vector.replaceAll('DISABLED', 'CONSERVATIVE_INCLUDED_ONLY'));
+    policy([
+      client('agent-a', agentA, 'anthropic-fast', { agentic: true, allowFunctions: true }),
+      client('agent-o', agentO, 'openai-fast', { agentic: true, allowFunctions: true }),
+      client('plain', plain, 'anthropic-fast'),
+    ]);
+    const server = app.getHttpAdapter().getInstance();
+    const send = (route: string, payload?: unknown, auth?: string) =>
+      server.inject({
+        method: payload ? 'POST' : 'GET',
+        url: '/included/v1/' + route,
+        headers: { authorization: 'Bearer ' + (auth ?? agentA) },
+        payload,
+      });
+    Object.assign(app.get(IncludedService), {
+      send: async (url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body));
+        expect(body.model).toMatch(/^(gpt-6-luna|claude-haiku-5-5)$/);
+        expect(JSON.stringify(body)).not.toContain('approved-project');
+        if (url.endsWith('messages'))
+          expect(new Headers(init.headers).get('x-api-key')).toBe(process.env.SIRIUS_INCLUDED_A!);
+        else
+          expect(new Headers(init.headers).get('authorization')).toBe('Bearer ' + upstream);
+        return fake(body);
+      },
+    });
+    const config = loadIncluded();
+    const now = Date.now();
+    for (const p of config.providers) {
+      expect(
+        db.importGrant({
+          credentialHash: digest(process.env[p.apiKeyRef.slice(1)]!),
+          poolId: p.poolId,
+          kind: p.kind,
+          org: 'org',
+          lot: 'december',
+          generation: 1,
+          revision: 1,
+          issuedAt: now - 1000,
+          observedAt: now,
+          expiresAt: now + 86400000,
+          evidenceUntil: now + 3600000,
+          grantNanos: '10000000000',
+          remainingNanos: '10000000000',
+          limitNanos: '9000000000',
+          marginNanos: '5010000000',
+          externalNanos: '0',
+          proof: 'b'.repeat(64),
+          manifestHash: config.manifestHash,
+          isolated: true,
+          noPaidLiability: true,
+          autoRecharge: false,
+          noPurchasedFunds: true,
+          exclusive: true,
+          pricesConfirmed: true,
+        }),
+      ).toBe(true);
+      expect(
+        db.authorizeConservative(p.poolId, {
+          revision: 1,
+          manifestHash: config.manifestHash,
+          proof: 'b'.repeat(64),
+        }),
+      ).toBe(true);
+    }
+    expect((await send('responses', o1, plain)).statusCode).toBe(403);
+    expect((await send('messages', m1, plain)).statusCode).toBe(403);
+    for (const [route, body, marker, token] of [
+      ['messages', m1, 'tool_use', agentA],
+      ['messages', m2, 'end_turn', agentA],
+      ['messages', m3, 'end_turn', agentA],
+      ['responses', o1, 'function_call', agentO],
+      ['responses', o2, 'response.completed', agentO],
+      ['responses', o3, 'response.completed', agentO],
+    ] as const) {
+      const res = await send(route, body, token);
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toContain(marker);
+    }
+    expect((await send('messages', m1)).statusCode).toBe(409);
+    expect((await send('responses', o1, agentO)).statusCode).toBe(409);
+    const claudeUsage = {
+      input_tokens: 100,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 20,
+    };
+    const gptUsage = {
+      input_tokens: 100,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 20,
+    };
+    expect(db.status('review-b').spentNanos).toBe(
+      String(3n * cost('claude-haiku-5-5', claudeUsage)),
+    );
+    expect(db.status('review-a').spentNanos).toBe(String(3n * cost('gpt-6-luna', gptUsage)));
+    expect(db.status('review-b').heldNanos).toBe('0');
+    expect(db.status('review-a').heldNanos).toBe('0');
+
+    const svc = app.get(IncludedService);
+    const enc = new TextEncoder();
+    const sse = (events: unknown[]) =>
+      enc.encode(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''));
+    for (const route of ['messages', 'responses'] as const) {
+      const o = route === 'responses';
+      const again = structuredClone(o ? o1 : m1);
+      if (o) again.input[1].content[0].text += ' again';
+      else again.messages[0].content[0].text += ' again';
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      Object.assign(svc, {
+        send: () =>
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(c) {
+                  ctrl = c;
+                },
+              }),
+              { headers: { 'content-type': 'text/event-stream' } },
+            ),
+          ),
+      });
+      const res = await svc.handle(
+        route,
+        o ? agentO : agentA,
+        again,
+        undefined,
+        new AbortController().signal,
+      );
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const id = o ? 'o' : 'm';
+      ctrl.enqueue(
+        sse(
+          o
+            ? [
+                {
+                  type: 'response.created',
+                  response: { id: 'r_' + id, status: 'in_progress', model: 'gpt-6-luna' },
+                },
+                {
+                  type: 'response.output_item.added',
+                  output_index: 0,
+                  item: {
+                    type: 'function_call',
+                    id: 'fc_' + id,
+                    call_id: 'call_' + id,
+                    name: 'read',
+                    arguments: '{"path":"fixture.txt"}',
+                  },
+                },
+              ]
+            : [
+                {
+                  type: 'message_start',
+                  message: {
+                    id: 'a_' + id,
+                    model: 'claude-haiku-5-5',
+                    usage: { ...claudeUsage, output_tokens: 1 },
+                  },
+                },
+                {
+                  type: 'content_block_start',
+                  index: 0,
+                  content_block: {
+                    type: 'tool_use',
+                    id: 'toolu_' + id,
+                    name: 'read',
+                    input: {},
+                  },
+                },
+              ],
+        ),
+      );
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain(o ? 'function_call' : 'tool_use');
+      ctrl.enqueue(
+        sse(
+          o
+            ? [
+                {
+                  type: 'response.completed',
+                  response: {
+                    id: 'r_' + id,
+                    model: 'gpt-6-luna',
+                    status: 'completed',
+                    usage: gptUsage,
+                  },
+                },
+              ]
+            : [
+                {
+                  type: 'message_delta',
+                  delta: { stop_reason: 'tool_use' },
+                  usage: { output_tokens: 20 },
+                },
+                { type: 'message_stop' },
+              ],
+        ),
+      );
+      const pendingRead = reader.read();
+      const pending = await Promise.race([
+        pendingRead.then((v) => v.value),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 200)),
+      ]);
+      expect(pending).toBeNull();
+      ctrl.close();
+      const flushed = new TextDecoder().decode((await pendingRead).value);
+      expect(flushed).toContain(o ? 'response.completed' : 'message_stop');
+      const capacity = (await send('capacity', undefined, o ? agentO : agentA)).json().resources;
+      expect(capacity).toHaveLength(1);
+      expect(capacity[0].freeSlots).toBe(1);
+    }
+    expect(db.status('review-a').heldNanos).toBe('0');
+    expect(db.status('review-b').heldNanos).toBe('0');
+
+    policy([
+      client('agent-a', agentA, 'anthropic-fast', { agentic: false, allowFunctions: true }),
+    ]);
+    expect(() => loadIncluded()).toThrow();
+    expect((await send('messages', m1)).statusCode).toBe(503);
+    policy([
+      client('agent-a', agentA, 'anthropic-fast', { agentic: true, allowFunctions: false }),
+    ]);
+    expect(() => loadIncluded()).toThrow();
+    expect((await send('messages', m1)).statusCode).toBe(503);
+    policy([
+      {
+        name: 'pub-agent',
+        classification: 'public',
+        tokenHash: digest(agentA),
+        aliases: ['anthropic-fast'],
+        limitNanos: '9000000000',
+        maxOutput: 4096,
+        approvals: [{ resource: 'anthropic-fast', digest: digest('pub') }],
+        agentic: true,
+        allowFunctions: true,
+      },
+    ]);
+    expect(() => loadIncluded()).toThrow();
+    expect((await send('messages', m1)).statusCode).toBe(503);
+  } finally {
+    db.close();
+    for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
+    Object.assign(process.env, old);
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Pi session UUID does not change approval or leave the gateway', async () => {
   const { approvedBody } = await import('../included/config');
   const input = { model: 'openai-fast', input: 'yes' };
