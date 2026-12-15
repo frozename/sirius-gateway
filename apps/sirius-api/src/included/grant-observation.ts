@@ -153,16 +153,43 @@ export function captureObservation(
   const grantUSD = ask('Original amount on that same grant row (0.00)');
   const prepaidUSD = ask('Purchased balance kept separate (0.00)');
   if (
-    !usd.safeParse(remainingUSD).success ||
     !remainingUSD ||
     !grantUSD ||
     !prepaidUSD ||
+    !usd.safeParse(remainingUSD).success ||
     !usd.safeParse(grantUSD).success ||
-    !usd.safeParse(prepaidUSD).success ||
-    toNanos(grantUSD) !== g.grantNanos ||
-    BigInt(toNanos(remainingUSD)) > BigInt(g.grantNanos) ||
-    toNanos(prepaidUSD) !== (g.excludedPrepaidNanos ?? '0')
+    !usd.safeParse(prepaidUSD).success
   )
+    return false;
+  if (toNanos(prepaidUSD) !== (g.excludedPrepaidNanos ?? '0')) {
+    // Keep the refused reading beside the ledger so the advisory cost poll
+    // sees the mismatch as a drift signal. This never reaches admission,
+    // reservation or settlement and the ledger stays read-only.
+    writeFileSync(
+      join(dir, g.poolId + '-' + randomUUID() + '.refused'),
+      JSON.stringify(
+        observation.parse({
+          pool: g.poolId,
+          kind,
+          org: g.org,
+          lot: g.lot,
+          revision: g.revision,
+          source,
+          observedAt,
+          remainingUSD,
+          grantUSD,
+          prepaidUSD,
+          autoRecharge: false,
+          exclusive: true,
+          pricesConfirmed: true,
+          expiryConfirmed: true,
+        }),
+      ) + '\n',
+      { flag: 'wx', mode: 0o600 },
+    );
+    return false;
+  }
+  if (toNanos(grantUSD) !== g.grantNanos || BigInt(toNanos(remainingUSD)) > BigInt(g.grantNanos))
     return false;
   if (
     ask(

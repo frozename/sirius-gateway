@@ -4,7 +4,16 @@ umask 077
 : "${LLAMA:?required}" "${PEN:?required}" "${OUT:?new absolute output path required}"
 case "$OUT" in /*) ;; *) exit 2;; esac
 test "$(bun --version)" = 1.4.3
-commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+# Stamp only when the source tree is its own git top level; mark dirty trees.
+root=$(pwd)
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+commit=unknown
+if [ -n "$top" ] && [ "$top" = "$root" ]; then
+  commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+  if [ "$commit" != unknown ] && [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
+    commit="$commit-dirty"
+  fi
+fi
 mkdir "$OUT"
 f=docs/contracts/managed-inference/v1
 cp "$f/disabled.yaml" "$f/offline/events.ts" "$f/offline/loopback.ts" "$f"/offline/mini/*.ts "$OUT"
