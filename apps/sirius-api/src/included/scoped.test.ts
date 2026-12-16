@@ -813,11 +813,18 @@ for (const route of ['responses', 'messages'] as const) {
     // before the reservation, not forwarded to a 400.
     expect(() => run(withSchema({ type: 'object', bogusKeyword: 1 }))).toThrow();
     // Every subschema-bearing keyword is descended into; invalid subschemas
-    // anywhere are refused.
-    expect(() => run(withSchema({ anyOf: [{ type: 'bogus' }] }))).toThrow();
-    expect(() => run(withSchema({ additionalProperties: { type: 7 } }))).toThrow();
-    expect(() => run(withSchema({ not: { type: 'bogus' } }))).toThrow();
-    expect(() => run(withSchema({ $defs: { x: { type: 'bogus' } } }))).toThrow();
+    // anywhere are refused. Each case carries a valid object root, so the
+    // refusal comes from the nested keyword itself rather than the root
+    // shape failing the object-rooted field schema.
+    const rooted = (extra: Record<string, unknown>) => ({
+      type: 'object',
+      properties: { ok: { type: 'string' } },
+      ...extra,
+    });
+    expect(() => run(withSchema(rooted({ anyOf: [{ type: 'bogus' }] })))).toThrow();
+    expect(() => run(withSchema(rooted({ additionalProperties: { type: 7 } })))).toThrow();
+    expect(() => run(withSchema(rooted({ not: { type: 'bogus' } })))).toThrow();
+    expect(() => run(withSchema(rooted({ $defs: { x: { type: 'bogus' } } })))).toThrow();
     expect(() =>
       run(withSchema({ type: 'object', properties: { x: { type: 'array' } } })),
     ).toThrow();
@@ -830,6 +837,100 @@ for (const route of ['responses', 'messages'] as const) {
           patternProperties: { '^x': { type: 'string' } },
           $defs: { x: { type: 'string' } },
           anyOf: [{ type: 'string' }, { type: 'null' }],
+        }),
+      ),
+    ).not.toThrow();
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic tool schemas check keyword values before reserving', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const withSchema = (schema: unknown) => {
+      const body = structuredClone(t1);
+      if (o) body.tools[0]!.parameters = schema;
+      else body.tools[0]!.input_schema = schema;
+      return body;
+    };
+    // A valid object root: every refusal below must come from the keyword
+    // value under test, not from the root shape.
+    const root = { type: 'object', properties: { ok: { type: 'string' } } };
+    // additionalProperties is a boolean or a schema; any other shape is
+    // refused instead of forwarded to a 400.
+    for (const bad of [7, 'x', null, [], [1]])
+      expect(() => run(withSchema({ ...root, additionalProperties: bad }))).toThrow();
+    expect(() => run(withSchema({ ...root, additionalProperties: true }))).not.toThrow();
+    expect(() => run(withSchema({ ...root, additionalProperties: false }))).not.toThrow();
+    // anyOf, oneOf, allOf and prefixItems are non-empty arrays of schemas;
+    // the 2020-12 metaschema gives its schema array a minimum of one item.
+    for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems'] as const)
+      expect(() => run(withSchema({ ...root, [key]: [] }))).toThrow();
+    // enum is a non-empty array.
+    expect(() => run(withSchema({ ...root, enum: [] }))).toThrow();
+    expect(() => run(withSchema({ ...root, enum: 'a' }))).toThrow();
+    // The comparison bounds are finite numbers.
+    for (const key of ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const) {
+      expect(() => run(withSchema({ ...root, [key]: '0' }))).toThrow();
+      expect(() => run(withSchema({ ...root, [key]: Infinity }))).toThrow();
+    }
+    // multipleOf is a positive finite number.
+    expect(() => run(withSchema({ ...root, multipleOf: 0 }))).toThrow();
+    expect(() => run(withSchema({ ...root, multipleOf: -1 }))).toThrow();
+    expect(() => run(withSchema({ ...root, multipleOf: NaN }))).toThrow();
+    // The count bounds are non-negative integers.
+    for (const key of [
+      'minLength',
+      'maxLength',
+      'minItems',
+      'maxItems',
+      'minProperties',
+      'maxProperties',
+    ] as const) {
+      expect(() => run(withSchema({ ...root, [key]: -1 }))).toThrow();
+      expect(() => run(withSchema({ ...root, [key]: 1.5 }))).toThrow();
+      expect(() => run(withSchema({ ...root, [key]: '2' }))).toThrow();
+    }
+    // The descriptive keywords are strings.
+    for (const key of ['description', 'title', 'format'] as const)
+      expect(() => run(withSchema({ ...root, [key]: 7 }))).toThrow();
+    // pattern is a string that compiles as a unicode regular expression.
+    expect(() => run(withSchema({ ...root, pattern: '[' }))).toThrow();
+    expect(() => run(withSchema({ ...root, pattern: 7 }))).toThrow();
+    // \p{Foo} compiles without the u flag and fails with it, pinning the flag.
+    expect(() => run(withSchema({ ...root, pattern: '\\p{Foo}' }))).toThrow();
+    // The flags are booleans.
+    for (const key of ['uniqueItems', 'nullable'] as const)
+      expect(() => run(withSchema({ ...root, [key]: 'yes' }))).toThrow();
+    // A type array holds unique valid type names.
+    expect(() => run(withSchema({ ...root, type: [] }))).toThrow();
+    expect(() => run(withSchema({ ...root, type: ['string', 'string'] }))).toThrow();
+    // required is an array of unique strings.
+    expect(() => run(withSchema({ ...root, required: ['ok', 'ok'] }))).toThrow();
+    // examples is an array.
+    expect(() => run(withSchema({ ...root, examples: 'x' }))).toThrow();
+    // $ref is a string naming a local definition the root declares.
+    expect(() => run(withSchema({ ...root, $ref: 7 }))).toThrow();
+    expect(() => run(withSchema({ ...root, $ref: '#/$defs/missing' }))).toThrow();
+    expect(() => run(withSchema({ ...root, $ref: '#/definitions/missing' }))).toThrow();
+    expect(() => run(withSchema({ ...root, $ref: '#/properties/ok' }))).toThrow();
+    expect(() => run(withSchema({ ...root, $ref: 'https://example.com/s' }))).toThrow();
+    // const and default take any value.
+    expect(() => run(withSchema({ ...root, const: 7, default: null }))).not.toThrow();
+    // The valid side of every rule above is admitted, including a $ref that
+    // resolves into the root's own $defs and definitions from a subschema.
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          $defs: { x: { type: 'string', minLength: 1, pattern: '^a+$' } },
+          definitions: { y: { type: 'number', multipleOf: 0.5 } },
+          properties: { ok: { $ref: '#/$defs/x' }, n: { $ref: '#/definitions/y' } },
+          additionalProperties: true,
+          uniqueItems: true,
+          examples: [{ ok: 'a' }],
+          anyOf: [{ ...root, enum: ['a'] }],
         }),
       ),
     ).not.toThrow();

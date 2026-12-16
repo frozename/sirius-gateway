@@ -78,11 +78,13 @@ const JSON_SCHEMA_TYPES = new Set([
   'boolean',
   'null',
 ]);
-// A hand-written structural check for the tool schema objects both providers
-// type as a free-form JSON Schema. Keywords are an allowlist: an unknown
-// keyword is refused rather than forwarded, and every subschema-bearing
-// keyword is validated recursively. An array-typed schema must carry items:
-// OpenAI answers a bare {type:'array'} with 400 after the reservation.
+// A hand-written structural and value check for the tool schema objects both
+// providers type as a free-form JSON Schema. Keywords are an allowlist: an
+// unknown keyword is refused rather than forwarded, every subschema-bearing
+// keyword is validated recursively, and each keyword's value is checked
+// against the shape the 2020-12 metaschema admits (const and default take
+// any value). An array-typed schema must carry items: OpenAI answers a bare
+// {type:'array'} with 400 after the reservation.
 const JSON_SCHEMA_KEYWORDS = new Set([
   'type',
   'properties',
@@ -123,7 +125,7 @@ const JSON_SCHEMA_KEYWORDS = new Set([
   'then',
   'else',
 ]);
-function validSchema(node: unknown, depth = 0): boolean {
+function validSchema(node: unknown, depth = 0, root: unknown = node): boolean {
   if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) return false;
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const s = node as Record<string, unknown>;
@@ -133,10 +135,61 @@ function validSchema(node: unknown, depth = 0): boolean {
     const types = Array.isArray(t) ? t : [t];
     if (
       types.length === 0 ||
-      !types.every((v) => typeof v === 'string' && JSON_SCHEMA_TYPES.has(v))
+      !types.every((v) => typeof v === 'string' && JSON_SCHEMA_TYPES.has(v)) ||
+      new Set(types).size !== types.length
     )
       return false;
-    if (types.includes('array') && !validSchema(s.items, depth + 1)) return false;
+    if (types.includes('array') && !validSchema(s.items, depth + 1, root)) return false;
+  }
+  // The keyword values are checked too, not only the keyword names: each
+  // keyword carries only shapes the 2020-12 metaschema and both providers
+  // accept, so a value-shaped 400 never survives past admission.
+  const finite = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+  const count = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+  for (const key of ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const)
+    if (key in s && !finite(s[key])) return false;
+  if ('multipleOf' in s && !(finite(s.multipleOf) && (s.multipleOf as number) > 0)) return false;
+  for (const key of [
+    'minLength',
+    'maxLength',
+    'minItems',
+    'maxItems',
+    'minProperties',
+    'maxProperties',
+  ] as const)
+    if (key in s && !count(s[key])) return false;
+  for (const key of ['description', 'title', 'format'] as const)
+    if (key in s && typeof s[key] !== 'string') return false;
+  for (const key of ['uniqueItems', 'nullable'] as const)
+    if (key in s && typeof s[key] !== 'boolean') return false;
+  if ('enum' in s && (!Array.isArray(s.enum) || s.enum.length === 0)) return false;
+  if ('examples' in s && !Array.isArray(s.examples)) return false;
+  if ('required' in s) {
+    if (!Array.isArray(s.required) || !s.required.every((v) => typeof v === 'string'))
+      return false;
+    if (new Set(s.required).size !== s.required.length) return false;
+  }
+  if ('pattern' in s) {
+    if (typeof s.pattern !== 'string') return false;
+    // Both providers compile patterns as unicode regular expressions; a
+    // pattern that fails to compile there is refused here.
+    try {
+      new RegExp(s.pattern, 'u');
+    } catch {
+      return false;
+    }
+  }
+  // $ref stays local and resolvable: #/$defs/<name> or #/definitions/<name>
+  // naming a definition the root schema actually declares. Remote refs and
+  // pointers elsewhere are refused rather than fetched or forwarded.
+  if ('$ref' in s) {
+    if (typeof s.$ref !== 'string') return false;
+    const m = /^#\/(\$defs|definitions)\/([^/]+)$/.exec(s.$ref);
+    if (!m) return false;
+    if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+    const defs = (root as Record<string, unknown>)[m[1]!];
+    if (!defs || typeof defs !== 'object' || Array.isArray(defs)) return false;
+    if (!(m[2]! in defs)) return false;
   }
   // A map of name -> schema; the map keys are arbitrary names, the values
   // are schemas.
@@ -144,28 +197,25 @@ function validSchema(node: unknown, depth = 0): boolean {
     !!v &&
     typeof v === 'object' &&
     !Array.isArray(v) &&
-    Object.values(v).every((sub) => validSchema(sub, depth + 1));
+    Object.values(v).every((sub) => validSchema(sub, depth + 1, root));
+  // anyOf, oneOf, allOf and prefixItems carry a non-empty list of schemas:
+  // the metaschema's schema array has a minimum of one item.
   const schemaList = (v: unknown) =>
-    Array.isArray(v) && v.every((sub) => validSchema(sub, depth + 1));
+    Array.isArray(v) && v.length > 0 && v.every((sub) => validSchema(sub, depth + 1, root));
   if ('properties' in s && !schemaMap(s.properties)) return false;
-  if (
-    'required' in s &&
-    (!Array.isArray(s.required) || !s.required.every((v) => typeof v === 'string'))
-  )
-    return false;
-  if ('items' in s && !validSchema(s.items, depth + 1)) return false;
+  if ('items' in s && !validSchema(s.items, depth + 1, root)) return false;
   if ('prefixItems' in s && !schemaList(s.prefixItems)) return false;
-  if ('not' in s && !validSchema(s.not, depth + 1)) return false;
+  if ('not' in s && !validSchema(s.not, depth + 1, root)) return false;
   for (const key of ['anyOf', 'oneOf', 'allOf'] as const)
     if (key in s && !schemaList(s[key])) return false;
   for (const key of ['if', 'then', 'else'] as const)
-    if (key in s && !validSchema(s[key], depth + 1)) return false;
+    if (key in s && !validSchema(s[key], depth + 1, root)) return false;
   // additionalProperties is a boolean or a schema; any other shape is
   // refused rather than forwarded.
   if (
     'additionalProperties' in s &&
-    typeof s.additionalProperties === 'object' &&
-    !validSchema(s.additionalProperties, depth + 1)
+    typeof s.additionalProperties !== 'boolean' &&
+    !validSchema(s.additionalProperties, depth + 1, root)
   )
     return false;
   if ('patternProperties' in s && !schemaMap(s.patternProperties)) return false;
