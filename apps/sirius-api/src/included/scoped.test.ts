@@ -809,6 +809,85 @@ for (const route of ['responses', 'messages'] as const) {
         }),
       ),
     ).not.toThrow();
+    // The keyword vocabulary is an allowlist: an unknown keyword is refused
+    // before the reservation, not forwarded to a 400.
+    expect(() => run(withSchema({ type: 'object', bogusKeyword: 1 }))).toThrow();
+    // Every subschema-bearing keyword is descended into; invalid subschemas
+    // anywhere are refused.
+    expect(() => run(withSchema({ anyOf: [{ type: 'bogus' }] }))).toThrow();
+    expect(() => run(withSchema({ additionalProperties: { type: 7 } }))).toThrow();
+    expect(() => run(withSchema({ not: { type: 'bogus' } }))).toThrow();
+    expect(() => run(withSchema({ $defs: { x: { type: 'bogus' } } }))).toThrow();
+    expect(() =>
+      run(withSchema({ type: 'object', properties: { x: { type: 'array' } } })),
+    ).toThrow();
+    // The same shapes on the valid side still pass.
+    expect(() =>
+      run(
+        withSchema({
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          patternProperties: { '^x': { type: 'string' } },
+          $defs: { x: { type: 'string' } },
+          anyOf: [{ type: 'string' }, { type: 'null' }],
+        }),
+      ),
+    ).not.toThrow();
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic admits a realistic Pi tool schema', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const schemas: Record<string, unknown> = {
+      read: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'File path' },
+          offset: { type: 'integer', minimum: 0 },
+          limit: { type: 'integer' },
+        },
+        required: ['path'],
+      },
+      write: {
+        type: 'object',
+        properties: { path: { type: 'string' }, content: { type: 'string' } },
+        required: ['path', 'content'],
+      },
+      edit: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          edits: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { oldText: { type: 'string' }, newText: { type: 'string' } },
+              required: ['oldText', 'newText'],
+            },
+          },
+        },
+        required: ['path', 'edits'],
+      },
+      bash: {
+        type: 'object',
+        properties: {
+          command: { type: 'array', items: { type: 'string' } },
+          encoding: { type: 'string', enum: ['utf-8', 'utf-16'] },
+          timeout_ms: { type: 'number', minimum: 0 },
+        },
+        required: ['command'],
+      },
+    };
+    const body = structuredClone(t1);
+    body.tools = Object.entries(schemas).map(([name, schema]) =>
+      o
+        ? { type: 'function', name, description: 'pi tool ' + name, parameters: schema }
+        : { name, description: 'pi tool ' + name, input_schema: schema },
+    );
+    expect(() => run(body)).not.toThrow();
   });
 }
 

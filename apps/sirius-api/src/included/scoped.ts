@@ -79,33 +79,98 @@ const JSON_SCHEMA_TYPES = new Set([
   'null',
 ]);
 // A hand-written structural check for the tool schema objects both providers
-// type as a free-form JSON Schema. Keyword vocabulary is not constrained;
-// each keyword that is checked is checked everywhere it can appear.
+// type as a free-form JSON Schema. Keywords are an allowlist: an unknown
+// keyword is refused rather than forwarded, and every subschema-bearing
+// keyword is validated recursively. An array-typed schema must carry items:
+// OpenAI answers a bare {type:'array'} with 400 after the reservation.
+const JSON_SCHEMA_KEYWORDS = new Set([
+  'type',
+  'properties',
+  'required',
+  'items',
+  'prefixItems',
+  'enum',
+  'const',
+  'description',
+  'title',
+  'default',
+  'examples',
+  'anyOf',
+  'oneOf',
+  'allOf',
+  'not',
+  'additionalProperties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  '$ref',
+  'format',
+  'minimum',
+  'maximum',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'multipleOf',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'minItems',
+  'maxItems',
+  'uniqueItems',
+  'minProperties',
+  'maxProperties',
+  'nullable',
+  'if',
+  'then',
+  'else',
+]);
 function validSchema(node: unknown, depth = 0): boolean {
   if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) return false;
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const s = node as Record<string, unknown>;
+  if (!Object.keys(s).every((k) => JSON_SCHEMA_KEYWORDS.has(k))) return false;
   if ('type' in s) {
     const t = s.type;
-    const ok =
-      typeof t === 'string'
-        ? JSON_SCHEMA_TYPES.has(t)
-        : Array.isArray(t) &&
-          t.length > 0 &&
-          t.every((v) => typeof v === 'string' && JSON_SCHEMA_TYPES.has(v));
-    if (!ok) return false;
+    const types = Array.isArray(t) ? t : [t];
+    if (
+      types.length === 0 ||
+      !types.every((v) => typeof v === 'string' && JSON_SCHEMA_TYPES.has(v))
+    )
+      return false;
+    if (types.includes('array') && !validSchema(s.items, depth + 1)) return false;
   }
-  if ('properties' in s) {
-    const p = s.properties;
-    if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
-    if (!Object.values(p).every((v) => validSchema(v, depth + 1))) return false;
-  }
+  // A map of name -> schema; the map keys are arbitrary names, the values
+  // are schemas.
+  const schemaMap = (v: unknown) =>
+    !!v &&
+    typeof v === 'object' &&
+    !Array.isArray(v) &&
+    Object.values(v).every((sub) => validSchema(sub, depth + 1));
+  const schemaList = (v: unknown) =>
+    Array.isArray(v) && v.every((sub) => validSchema(sub, depth + 1));
+  if ('properties' in s && !schemaMap(s.properties)) return false;
   if (
     'required' in s &&
     (!Array.isArray(s.required) || !s.required.every((v) => typeof v === 'string'))
   )
     return false;
   if ('items' in s && !validSchema(s.items, depth + 1)) return false;
+  if ('prefixItems' in s && !schemaList(s.prefixItems)) return false;
+  if ('not' in s && !validSchema(s.not, depth + 1)) return false;
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const)
+    if (key in s && !schemaList(s[key])) return false;
+  for (const key of ['if', 'then', 'else'] as const)
+    if (key in s && !validSchema(s[key], depth + 1)) return false;
+  // additionalProperties is a boolean or a schema; any other shape is
+  // refused rather than forwarded.
+  if (
+    'additionalProperties' in s &&
+    typeof s.additionalProperties === 'object' &&
+    !validSchema(s.additionalProperties, depth + 1)
+  )
+    return false;
+  if ('patternProperties' in s && !schemaMap(s.patternProperties)) return false;
+  for (const key of ['$defs', 'definitions'] as const)
+    if (key in s && !schemaMap(s[key])) return false;
   return true;
 }
 const token = '[A-Za-z0-9_-]';
