@@ -22,6 +22,9 @@ import { EmbeddingsController } from './controllers/embeddings.controller';
 import { ModelsController } from './controllers/models.controller';
 import { HealthController } from './controllers/health.controller';
 
+// Replaced at bundle time by the build script (--define SIRIUS_BUILD_COMMIT).
+declare const SIRIUS_BUILD_COMMIT: string | undefined;
+
 const profile = process.env.SIRIUS_PROFILE;
 if (profile !== undefined && profile !== 'included-loopback' && profile !== 'default')
   throw Error('Unknown Sirius profile');
@@ -35,6 +38,10 @@ class PrivateHealth {
       status: 'ok',
       profile: 'included-loopback',
       admissionEnabled: process.env.SIRIUS_INCLUDED_ENABLE === '1',
+      build: {
+        commit:
+          typeof SIRIUS_BUILD_COMMIT === 'string' ? SIRIUS_BUILD_COMMIT : 'unknown',
+      },
     };
   }
 }

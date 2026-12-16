@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Ledger } from '@sirius/policy/credits/ledger';
@@ -117,6 +117,27 @@ test('real unexplained decrease suspends rather than rolling the time forward', 
     expect(scan()).toBe('refused');
     expect(db.supervise('claude').revision).toBe(1);
     expect(db.status('claude').available).toBe(false);
+  }));
+
+test('a prepaid mismatch at capture is kept as a refused reading for the cost poll', () =>
+  fixture((dir, db, scan) => {
+    const ask =
+      (...answers: string[]) =>
+      () =>
+        answers.shift() ?? null;
+    expect(captureObservation(dir, grant, ask('read', '200.00', '200.00', '0.00'))).toBe(false);
+    const names = readdirSync(dir).filter((n) => n.endsWith('.refused'));
+    expect(names).toHaveLength(1);
+    const kept = JSON.parse(readFileSync(join(dir, names[0]!), 'utf8'));
+    expect(kept).toMatchObject({
+      pool: 'claude',
+      org: 'test-org',
+      lot: 'test-lot',
+      revision: 1,
+      prepaidUSD: '0.00',
+    });
+    expect(typeof kept.observedAt).toBe('number');
+    expect(scan()).toBe('waiting');
   }));
 
 test('operator confirms the active lot and enters exact balances before publishing once', () =>
