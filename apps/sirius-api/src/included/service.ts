@@ -128,8 +128,8 @@ export class IncludedService {
         });
         if (route === 'status') return Response.json({ schemaVersion: 1, pools });
         const resources = providers.flatMap((p, i) => {
-          const report = ledger.audit(p.poolId);
-          const open = 'openAttempts' in report ? report.openAttempts : 0;
+          const report = ledger!.audit(p.poolId);
+          const open = ('openAttempts' in report ? report.openAttempts : 0) ?? 0;
           return p.models.flatMap((m) =>
             m.publicModelIds
               .filter((id) => client!.aliases.includes(id))

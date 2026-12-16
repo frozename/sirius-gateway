@@ -93,7 +93,7 @@ test('a pool with maxActive 3 admits three in-flight calls, refuses the fourth a
   let release = () => {};
   const gate = new Promise<void>((r) => (release = r));
   const sent: string[] = [];
-  service.send = async (url: string) => {
+  (service as unknown as { send: (url: string) => Promise<Response> }).send = async (url: string) => {
     sent.push(url);
     await gate;
     return Response.json({
@@ -201,7 +201,7 @@ test('a pool with maxActive 3 admits three in-flight calls, refuses the fourth a
     });
     const refused = await service.handle('responses', token, payloads[3]!, undefined, signal);
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error.code).toBe('admission_refused');
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe('admission_refused');
     expect(sent).toHaveLength(3);
     release();
     expect(await Promise.all(inflight.map((p) => p.then((r) => r.status)))).toEqual([
