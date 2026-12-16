@@ -14,6 +14,10 @@ const provider = z.strictObject({
   apiKeyRef: z.enum(['$SIRIUS_INCLUDED_O', '$SIRIUS_INCLUDED_A']),
   mode: z.enum(['STRICT_INCLUDED_ONLY', 'CONSERVATIVE_INCLUDED_ONLY', 'DISABLED']),
   generation: z.int().positive(),
+  // Per-pool upstream concurrency. Shipping defaults keep single-flight pools byte-identical.
+  maxActive: z.int().min(1).max(16).default(1),
+  // Conservative pools stay single-flight unless this opt-in lets them admit up to maxActive.
+  conservativeConcurrency: z.boolean().default(false),
   models: z
     .array(
       z.strictObject({
@@ -132,7 +136,19 @@ export function loadIncluded() {
   const hashed = clients.map(({ agentic, ...client }) =>
     agentic ? { ...client, agentic } : client,
   );
-  return { providers, clients, manifestHash: digest(JSON.stringify({ providers, clients: hashed })) };
+  // `maxActive` and `conservativeConcurrency` came later still. At their
+  // defaults they stay out of the pre-image too, so single-flight pools keep
+  // the digest they had before per-pool concurrency existed.
+  const hashedProviders = providers.map(({ maxActive, conservativeConcurrency, ...provider }) => ({
+    ...provider,
+    ...(maxActive !== 1 ? { maxActive } : {}),
+    ...(conservativeConcurrency ? { conservativeConcurrency } : {}),
+  }));
+  return {
+    providers,
+    clients,
+    manifestHash: digest(JSON.stringify({ providers: hashedProviders, clients: hashed })),
+  };
 }
 export type Client = ReturnType<typeof loadIncluded>['clients'][number];
 

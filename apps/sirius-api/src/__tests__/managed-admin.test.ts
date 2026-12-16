@@ -89,7 +89,6 @@ test('local administration binds current inventory, rejects mismatches and masks
       digest: digest('body'),
       cap: 5000n,
       limit: 10000000n,
-      maxActive: 1,
     };
     const id = open.reserve(request)!;
     expect(id).toBeString();

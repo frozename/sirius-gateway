@@ -52,6 +52,17 @@ const reviewPermit = z.strictObject({
   ceiling: nanos,
   until: time,
 });
+export interface PoolConcurrency {
+  maxActive: number;
+  conservativeConcurrency: boolean;
+}
+// The single source for how many holds a pool may carry at once. A
+// conservative pool stays single-flight unless its own configuration opts in;
+// a reservation can never opt in per call.
+export function effectiveSlots(pool?: Partial<PoolConcurrency>, conservative?: boolean) {
+  return conservative && !pool?.conservativeConcurrency ? 1 : (pool?.maxActive ?? 1);
+}
+const singleFlight: PoolConcurrency = { maxActive: 1, conservativeConcurrency: false };
 interface Reservation {
   conservative?: boolean;
   project?: string;
@@ -67,7 +78,6 @@ interface Reservation {
   limit: bigint;
   manifestHash: string;
   model: string;
-  maxActive: number;
 }
 interface Attempt {
   id: string;
@@ -428,7 +438,12 @@ export class Ledger {
     manifestHash?: string,
     kind?: string,
     credentialHash?: string,
-    quota?: { conservative?: boolean; consumer: string; limit: bigint; background?: boolean },
+    quota?: {
+      conservative?: boolean;
+      consumer: string;
+      limit: bigint;
+      background?: boolean;
+    } & Partial<PoolConcurrency>,
   ) {
     return this.db.transaction(() => {
       const current = this.current(pool);
@@ -449,12 +464,13 @@ export class Ledger {
       const eligible = quota?.background ? this.backgroundFree(g, free) : free;
       const usable = quota ? min(eligible, quota.limit - used) : free;
       const report = this.audit(pool);
+      const slots = effectiveSlots(quota, quota?.conservative);
       const available =
         (!quota ||
           (quota.conservative
             ? this.permitted(g)
             : !this.permitted(g) && (spent === 0n || report.reconciled))) &&
-        active === 0 &&
+        active < slots &&
         !current.stopped &&
         fresh(g, Date.now()) &&
         usable > 0n &&
@@ -769,7 +785,7 @@ export class Ledger {
   }
   // A committed attempt is the send intent. There is no automatic lease
   // release: process death even one instruction later leaves a durable hold.
-  reserve(r: Reservation): string | null {
+  reserve(r: Reservation, pool: PoolConcurrency = singleFlight): string | null {
     return this.db
       .transaction(() => {
         const cur = this.current(r.poolId);
@@ -788,8 +804,8 @@ export class Ledger {
         if (
           !fresh(g, Date.now()) ||
           !!r.conservative !== this.permitted(g) ||
-          (r.conservative && (active > 0 || r.background)) ||
-          active >= r.maxActive ||
+          (r.conservative && r.background) ||
+          active >= effectiveSlots(pool, r.conservative) ||
           r.cap > usable ||
           (r.background && r.cap > this.backgroundFree(g, usable)) ||
           used + r.cap > r.limit

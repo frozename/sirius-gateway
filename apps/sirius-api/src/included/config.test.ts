@@ -86,3 +86,33 @@ test('the agentic opt-in pins an exact manifest and stays isolated from other fi
   expect(load([agent], 'CONSERVATIVE_INCLUDED_ONLY').manifestHash).toBe(PINNED_AGENTIC_HASH);
   expect(load([control], 'CONSERVATIVE_INCLUDED_ONLY').manifestHash).toBe(PINNED_CONTROL_HASH);
 });
+
+test('per-pool concurrency stays out of the digest at its defaults and binds it otherwise', () => {
+  const base = load([client()]).manifestHash;
+  expect(base).toBe(PINNED_MAIN_HASH);
+  const withPool = (extra: string) => {
+    const dir = mkdtempSync(tmpdir() + '/sirius-hash-');
+    try {
+      const inventory = readFileSync(
+        resolve(import.meta.dir, '../../../../docs/contracts/managed-inference/v1/disabled.yaml'),
+        'utf8',
+      ).replaceAll('DISABLED', 'STRICT_INCLUDED_ONLY');
+      writeFileSync(
+        dir + '/inventory.yaml',
+        inventory.replace(/^(\s*)poolId:/m, `$1${extra}\n$1poolId:`),
+      );
+      writeFileSync(dir + '/policy', JSON.stringify({ schemaVersion: 1, clients: [client()] }));
+      Object.assign(process.env, {
+        LLAMACTL_PROVIDERS_FILE: dir + '/inventory.yaml',
+        SIRIUS_INCLUDED_POLICY: dir + '/policy',
+      });
+      return loadIncluded().manifestHash;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  expect(withPool('maxActive: 1')).toBe(base);
+  expect(withPool('conservativeConcurrency: false')).toBe(base);
+  expect(withPool('maxActive: 2')).not.toBe(base);
+  expect(withPool('conservativeConcurrency: true')).not.toBe(base);
+});

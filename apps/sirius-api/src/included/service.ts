@@ -1,6 +1,6 @@
 import { agenticBody, scopedBody, UnapprovedContext } from './scoped';
 import { Injectable } from '@nestjs/common';
-import { Ledger, identifier } from '@sirius/policy/credits/ledger';
+import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
 import { approvedBody, digest, equalHash, ledgerPath, loadIncluded, type Provider } from './config';
 import { Observation, prepare } from './native';
@@ -71,6 +71,8 @@ export class IncludedService {
                   conservative: client.classification === 'project-source',
                   background: client.background === true,
                   limit: BigInt(client.limitNanos),
+                  maxActive: p.maxActive,
+                  conservativeConcurrency: p.conservativeConcurrency,
                 }
               : undefined,
           );
@@ -100,6 +102,8 @@ export class IncludedService {
                             conservative: c.classification === 'project-source',
                             background: c.background === true,
                             limit: BigInt(c.limitNanos),
+                            maxActive: p.maxActive,
+                            conservativeConcurrency: p.conservativeConcurrency,
                           },
                         );
                     return (
@@ -123,30 +127,38 @@ export class IncludedService {
           };
         });
         if (route === 'status') return Response.json({ schemaVersion: 1, pools });
-        const resources = providers.flatMap((p, i) =>
-          p.models.flatMap((m) =>
+        const resources = providers.flatMap((p, i) => {
+          const report = ledger!.audit(p.poolId);
+          const open = ('openAttempts' in report ? report.openAttempts : 0) ?? 0;
+          // Report the same effective slot count the ledger admits against.
+          const slots = effectiveSlots(p, client!.classification === 'project-source');
+          return p.models.flatMap((m) =>
             m.publicModelIds
               .filter((id) => client!.aliases.includes(id))
               .map((resource) => {
                 const state = pools[i]!;
                 const available = state.availableModelIds.includes(resource);
+                // usableNanos is already net of open holds and spent debits, so
+                // whole holds fundable from it also cap the pool and client limit.
+                const hold = bound(m.upstreamModelId, client!.maxOutput);
                 return {
                   resource,
                   protocol: m.protocol,
                   group: digest(p.poolId).slice(0, 16),
                   availability: available ? 'available' : 'unavailable',
-                  maxConcurrency: 1,
-                  freeSlots: available ? 1 : 0,
+                  maxConcurrency: slots,
+                  freeSlots: available
+                    ? Math.min(
+                        Math.max(0, slots - open),
+                        Number(BigInt(state.usableNanos) / hold),
+                      )
+                    : 0,
                   eligibleForBackgroundWork: available && client!.background === true,
                 };
               }),
-          ),
-        );
-        return Response.json({
-          schemaVersion: 1,
-          validUntil: Date.now() + 30000,
-          resources,
+          );
         });
+        return Response.json({ schemaVersion: 1, validUntil: Date.now() + 30000, resources });
       }
       if (
         !client ||
@@ -227,8 +239,10 @@ export class IncludedService {
         digest: digest(payload.wire),
         cap: bound(model, payload.max),
         limit: BigInt(client.limitNanos),
-        maxActive: 1,
         background: client.background === true,
+      }, {
+        maxActive: provider.maxActive,
+        conservativeConcurrency: provider.conservativeConcurrency,
       });
       if (!id) return refuse(409, 'admission_refused');
       const abort = AbortSignal.any([signal, AbortSignal.timeout(90000)]);
