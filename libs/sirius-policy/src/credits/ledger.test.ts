@@ -42,8 +42,9 @@ const request = {
   limit: 100n,
   manifestHash: grant.manifestHash,
   model: 'sonnet',
-  maxActive: 100,
 };
+// Pool configuration is bound to the pool, never to a single reservation.
+const wide = { maxActive: 100, conservativeConcurrency: false };
 function fixture(fn: (a: Ledger, b: Ledger) => void) {
   const dir = mkdtempSync(tmpdir() + '/sirius-ledger-');
   const a = new Ledger(dir + '/ledger', true),
@@ -61,7 +62,7 @@ function fixture(fn: (a: Ledger, b: Ledger) => void) {
 test('shared liability across connections, exclusive send and idempotent settlement', () =>
   fixture((a, b) => {
     const ids = Array.from({ length: 100 }, (_, i) =>
-      (i % 2 ? a : b).reserve({ ...request, key: String(i) }),
+      (i % 2 ? a : b).reserve({ ...request, key: String(i) }, wide),
     ).filter(Boolean);
     expect(ids).toHaveLength(14);
     expect(a.status('claude').heldNanos).toBe('98');
@@ -106,7 +107,7 @@ test('reject invalid evidence and stale grants, update costs without resetting l
 test('ambiguous execution cannot be forgotten, over-bound debits freeze the pool', () =>
   fixture((a, b) => {
     const id = a.reserve(request)!;
-    expect(b.reserve({ ...request, maxActive: 1, key: 'new' })).toBeNull();
+    expect(b.reserve({ ...request, key: 'new' })).toBeNull();
     expect(b.settle(id, 8n, grant.proof)).toBe(false);
     expect(b.status('claude').spentNanos).toBe('8');
     expect(b.status('claude').available).toBe(false);
@@ -164,7 +165,7 @@ test('two processes cannot oversubscribe a lot and abrupt exit preserves committ
   await Bun.write(${JSON.stringify(dir)}+'/'+tag,'ready');
   while(!await Bun.file(${JSON.stringify(dir)}+'/go').exists())await Bun.sleep(2);
   for(let n=0;n<30;n++){
-   try{db.reserve({...req,cap:7n,limit:100n,key:tag+n})}
+   try{db.reserve({...req,cap:7n,limit:100n,key:tag+n},${JSON.stringify(wide)})}
    catch(e){if(e.code!=='SQLITE_BUSY')throw e}
    await Bun.sleep(1);
   }
@@ -443,11 +444,11 @@ test('status and admission use strict evidence and expiration guards and recover
           db.importGrant({ ...grant, evidenceUntil: now + evidenceMs, expiresAt: now + lifeMs }),
         ).toBe(ready);
         expect(db.status('claude').available).toBe(ready);
-        const id = db.reserve({ ...request, maxActive: 1 });
+        const id = db.reserve({ ...request });
         expect(Boolean(id)).toBe(ready);
         if (id) {
           expect(db.status('claude').available).toBe(false);
-          expect(db.reserve({ ...request, maxActive: 1, key: 'concurrent' })).toBeNull();
+          expect(db.reserve({ ...request, key: 'concurrent' })).toBeNull();
           expect(db.settle(id, 2n, grant.proof)).toBe(true);
           expect(db.status('claude').available).toBe(true);
           Date.now = () => now + 1;
@@ -552,12 +553,40 @@ test('renewal cannot bury an unreconciled debit even after expiration', () =>
 
 test('per-pool maxActive admits the configured concurrency and refuses the rest', () =>
   fixture((a, b) => {
-    const ids = ['one', 'two', 'three'].map((key) => a.reserve({ ...request, maxActive: 3, key }));
+    const pool = { maxActive: 3, conservativeConcurrency: false };
+    const ids = ['one', 'two', 'three'].map((key) => a.reserve({ ...request, key }, pool));
     expect(ids.filter(Boolean)).toHaveLength(3);
     expect(a.status('claude').heldNanos).toBe('21');
-    expect(b.reserve({ ...request, maxActive: 3, key: 'four' })).toBeNull();
+    expect(b.reserve({ ...request, key: 'four' }, pool)).toBeNull();
     expect(a.settle(ids[0]!, 3n, grant.proof)).toBe(true);
-    expect(b.reserve({ ...request, maxActive: 3, key: 'four' })).toBeTruthy();
+    expect(b.reserve({ ...request, key: 'four' }, pool)).toBeTruthy();
+  }));
+
+test('concurrent holds can never fund more caps than the pool usable balance', () =>
+  fixture((a, b) => {
+    const g = {
+      ...grant,
+      poolId: 'funds',
+      lot: 'funds',
+      grantNanos: '30',
+      remainingNanos: '30',
+      limitNanos: '30',
+      marginNanos: '10',
+    };
+    expect(a.importGrant(g)).toBe(true);
+    const pool = { maxActive: 3, conservativeConcurrency: false };
+    const held = ['one', 'two'].map((key) =>
+      a.reserve({ ...request, poolId: 'funds', cap: 7n, key }, pool),
+    );
+    expect(held.filter(Boolean)).toHaveLength(2);
+    // The third hold still has a free slot but the usable balance cannot fund it.
+    expect(b.reserve({ ...request, poolId: 'funds', cap: 7n, key: 'three' }, pool)).toBeNull();
+    const state = b.status('funds');
+    expect(state.heldNanos).toBe('14');
+    expect(BigInt(state.heldNanos) + BigInt(state.spentNanos)).toBeLessThanOrEqual(20n);
+    expect(a.settle(held[0]!, 3n, grant.proof)).toBe(true);
+    expect(b.reserve({ ...request, poolId: 'funds', cap: 7n, key: 'three' }, pool)).toBeTruthy();
+    expect(b.reserve({ ...request, poolId: 'funds', cap: 7n, key: 'four' }, pool)).toBeNull();
   }));
 
 test('conservative concurrency stays single-flight unless the pool opts in', () =>
@@ -574,11 +603,16 @@ test('conservative concurrency stays single-flight unless the pool opts in', () 
     expect(a.importGrant(g)).toBe(true);
     const permit = { revision: 1, manifestHash: g.manifestHash, proof: grant.proof };
     expect(a.authorizeConservative('fresh', permit)).toBe(true);
-    const r = { ...request, poolId: 'fresh', conservative: true, maxActive: 3 };
-    const first = a.reserve(r)!;
+    const r = { ...request, poolId: 'fresh', conservative: true };
+    const single = { maxActive: 3, conservativeConcurrency: false };
+    const opted = { maxActive: 3, conservativeConcurrency: true };
+    const first = a.reserve(r, single)!;
     expect(first).toBeTruthy();
-    expect(b.reserve({ ...r, key: 'next' })).toBeNull();
-    expect(b.reserve({ ...r, key: 'second', conservativeConcurrency: true })).toBeTruthy();
+    expect(b.reserve({ ...r, key: 'next' }, single)).toBeNull();
+    // The opt-in binds to the pool configuration; a reservation cannot smuggle it in.
+    const smuggled = { ...r, key: 'second', conservativeConcurrency: true };
+    expect(b.reserve(smuggled, single)).toBeNull();
+    expect(b.reserve({ ...r, key: 'second' }, opted)).toBeTruthy();
     const scoped = { consumer: r.consumer, limit: 100n, conservative: true };
     expect(
       b.status('fresh', 1, g.manifestHash, g.kind, g.credentialHash, {
@@ -590,9 +624,9 @@ test('conservative concurrency stays single-flight unless the pool opts in', () 
     expect(
       b.status('fresh', 1, g.manifestHash, g.kind, g.credentialHash, scoped).available,
     ).toBe(false);
-    expect(a.reserve({ ...r, key: 'third', conservativeConcurrency: true })).toBeTruthy();
-    expect(b.reserve({ ...r, key: 'fourth', conservativeConcurrency: true })).toBeNull();
-    expect(b.reserve({ ...r, key: 'bg', conservativeConcurrency: true, background: true })).toBeNull();
+    expect(a.reserve({ ...r, key: 'third' }, opted)).toBeTruthy();
+    expect(b.reserve({ ...r, key: 'fourth' }, opted)).toBeNull();
+    expect(b.reserve({ ...r, key: 'bg', background: true }, opted)).toBeNull();
     expect(a.settle(first, 3n, grant.proof)).toBe(true);
     expect(b.reserve({ ...r, key: 'next' })).toBeNull();
   }));
@@ -614,7 +648,7 @@ test('conservative approval carries debits, blocks unknown sends and cannot surv
       poolId: 'fresh',
     };
     expect(a.importGrant(g)).toBe(true);
-    const r = { ...request, poolId: 'fresh', key: 'test', conservative: true, maxActive: 1 };
+    const r = { ...request, poolId: 'fresh', key: 'test', conservative: true };
     expect(a.reserve(r)).toBeNull();
     expect(a.authorizeConservative('fresh', permit)).toBe(true);
     const first = a.reserve(r)!;

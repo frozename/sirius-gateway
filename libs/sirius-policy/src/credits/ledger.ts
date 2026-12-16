@@ -52,6 +52,17 @@ const reviewPermit = z.strictObject({
   ceiling: nanos,
   until: time,
 });
+export interface PoolConcurrency {
+  maxActive: number;
+  conservativeConcurrency: boolean;
+}
+// The single source for how many holds a pool may carry at once. A
+// conservative pool stays single-flight unless its own configuration opts in;
+// a reservation can never opt in per call.
+export function effectiveSlots(pool?: Partial<PoolConcurrency>, conservative?: boolean) {
+  return conservative && !pool?.conservativeConcurrency ? 1 : (pool?.maxActive ?? 1);
+}
+const singleFlight: PoolConcurrency = { maxActive: 1, conservativeConcurrency: false };
 interface Reservation {
   conservative?: boolean;
   project?: string;
@@ -67,8 +78,6 @@ interface Reservation {
   limit: bigint;
   manifestHash: string;
   model: string;
-  maxActive: number;
-  conservativeConcurrency?: boolean;
 }
 interface Attempt {
   id: string;
@@ -434,9 +443,7 @@ export class Ledger {
       consumer: string;
       limit: bigint;
       background?: boolean;
-      maxActive?: number;
-      conservativeConcurrency?: boolean;
-    },
+    } & Partial<PoolConcurrency>,
   ) {
     return this.db.transaction(() => {
       const current = this.current(pool);
@@ -457,9 +464,7 @@ export class Ledger {
       const eligible = quota?.background ? this.backgroundFree(g, free) : free;
       const usable = quota ? min(eligible, quota.limit - used) : free;
       const report = this.audit(pool);
-      // Without the opt-in a conservative pool still reports single-flight.
-      const slots =
-        quota?.conservative && !quota.conservativeConcurrency ? 1 : (quota?.maxActive ?? 1);
+      const slots = effectiveSlots(quota, quota?.conservative);
       const available =
         (!quota ||
           (quota.conservative
@@ -780,7 +785,7 @@ export class Ledger {
   }
   // A committed attempt is the send intent. There is no automatic lease
   // release: process death even one instruction later leaves a durable hold.
-  reserve(r: Reservation): string | null {
+  reserve(r: Reservation, pool: PoolConcurrency = singleFlight): string | null {
     return this.db
       .transaction(() => {
         const cur = this.current(r.poolId);
@@ -799,8 +804,8 @@ export class Ledger {
         if (
           !fresh(g, Date.now()) ||
           !!r.conservative !== this.permitted(g) ||
-          (r.conservative && (r.background || (!r.conservativeConcurrency && active > 0))) ||
-          active >= r.maxActive ||
+          (r.conservative && r.background) ||
+          active >= effectiveSlots(pool, r.conservative) ||
           r.cap > usable ||
           (r.background && r.cap > this.backgroundFree(g, usable)) ||
           used + r.cap > r.limit
