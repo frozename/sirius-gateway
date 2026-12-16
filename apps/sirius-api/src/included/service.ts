@@ -1,4 +1,4 @@
-import { scopedBody } from './scoped';
+import { agenticBody, scopedBody, UnapprovedContext } from './scoped';
 import { Injectable } from '@nestjs/common';
 import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
@@ -184,8 +184,17 @@ export class IncludedService {
       const normalized = approvedBody(body);
       let approved;
       try {
-        approved = scoped ? scopedBody(route, normalized, client.projects!) : undefined;
-      } catch {
+        approved = scoped
+          ? client.agentic
+            ? agenticBody(route, normalized, client.projects!)
+            : scopedBody(route, normalized, client.projects!)
+          : undefined;
+      } catch (e) {
+        // For an opted-in seat, policy refusals stay 403 while a body the
+        // upstream would 400 is unsupported: still refused before reserve,
+        // just with the code the request shape earned.
+        if (client.agentic && !(e instanceof UnapprovedContext))
+          return refuse(422, 'unsupported_request');
         return refuse(403, 'unapproved_input');
       }
       const requestHash = digest(JSON.stringify(approved ?? normalized));
@@ -208,7 +217,9 @@ export class IncludedService {
       const url = o
         ? 'https://api.openai.com/v1/responses'
         : 'https://api.anthropic.com/v1/messages';
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+      };
       if (o) headers.authorization = 'Bearer ' + apiKey;
       else {
         headers['x-api-key'] = apiKey;
@@ -264,7 +275,9 @@ export class IncludedService {
         const bytes = await bounded(response);
         meter.json(JSON.parse(bytes.toString()));
         if (!db.settle(id, meter.finish(), proof.update(bytes).digest('hex'))) return refuse();
-        return new Response(bytes, { headers: { 'content-type': 'application/json' } });
+        return new Response(bytes, {
+          headers: { 'content-type': 'application/json' },
+        });
       }
       if (type !== 'text/event-stream') {
         await response.body.cancel();
@@ -321,7 +334,9 @@ export class IncludedService {
         },
       });
       transferred = true;
-      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      return new Response(stream, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
     } catch {
       return refuse();
     } finally {
