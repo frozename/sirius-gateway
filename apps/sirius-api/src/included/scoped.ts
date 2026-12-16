@@ -189,7 +189,7 @@ function validSchema(node: unknown, depth = 0, root: unknown = node): boolean {
     if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
     const defs = (root as Record<string, unknown>)[m[1]!];
     if (!defs || typeof defs !== 'object' || Array.isArray(defs)) return false;
-    if (!(m[2]! in defs)) return false;
+    if (!Object.hasOwn(defs, m[2]!)) return false;
   }
   // A map of name -> schema; the map keys are arbitrary names, the values
   // are schemas.

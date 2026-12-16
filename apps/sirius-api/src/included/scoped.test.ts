@@ -895,6 +895,12 @@ for (const route of ['responses', 'messages'] as const) {
     // The descriptive keywords are strings.
     for (const key of ['description', 'title', 'format'] as const)
       expect(() => run(withSchema({ ...root, [key]: 7 }))).toThrow();
+    // A $ref must name an own definition: inherited object keys do not resolve.
+    for (const key of ['toString', 'constructor', '__proto__', 'hasOwnProperty'])
+      for (const where of ['$defs', 'definitions'] as const)
+        expect(() =>
+          run(withSchema({ ...root, properties: { a: { $ref: '#/' + where + '/' + key } }, [where]: {} })),
+        ).toThrow();
     // pattern is a string that compiles as a unicode regular expression.
     expect(() => run(withSchema({ ...root, pattern: '[' }))).toThrow();
     expect(() => run(withSchema({ ...root, pattern: 7 }))).toThrow();
