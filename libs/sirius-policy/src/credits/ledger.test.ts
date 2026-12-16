@@ -550,6 +550,53 @@ test('renewal cannot bury an unreconciled debit even after expiration', () =>
     }
   }));
 
+test('per-pool maxActive admits the configured concurrency and refuses the rest', () =>
+  fixture((a, b) => {
+    const ids = ['one', 'two', 'three'].map((key) => a.reserve({ ...request, maxActive: 3, key }));
+    expect(ids.filter(Boolean)).toHaveLength(3);
+    expect(a.status('claude').heldNanos).toBe('21');
+    expect(b.reserve({ ...request, maxActive: 3, key: 'four' })).toBeNull();
+    expect(a.settle(ids[0]!, 3n, grant.proof)).toBe(true);
+    expect(b.reserve({ ...request, maxActive: 3, key: 'four' })).toBeTruthy();
+  }));
+
+test('conservative concurrency stays single-flight unless the pool opts in', () =>
+  fixture((a, b) => {
+    const g = {
+      ...grant,
+      poolId: 'fresh',
+      lot: 'new',
+      grantNanos: '80000000000',
+      remainingNanos: '80000000000',
+      limitNanos: '72000000000',
+      marginNanos: '8010000000',
+    };
+    expect(a.importGrant(g)).toBe(true);
+    const permit = { revision: 1, manifestHash: g.manifestHash, proof: grant.proof };
+    expect(a.authorizeConservative('fresh', permit)).toBe(true);
+    const r = { ...request, poolId: 'fresh', conservative: true, maxActive: 3 };
+    const first = a.reserve(r)!;
+    expect(first).toBeTruthy();
+    expect(b.reserve({ ...r, key: 'next' })).toBeNull();
+    expect(b.reserve({ ...r, key: 'second', conservativeConcurrency: true })).toBeTruthy();
+    const scoped = { consumer: r.consumer, limit: 100n, conservative: true };
+    expect(
+      b.status('fresh', 1, g.manifestHash, g.kind, g.credentialHash, {
+        ...scoped,
+        conservativeConcurrency: true,
+        maxActive: 3,
+      }).available,
+    ).toBe(true);
+    expect(
+      b.status('fresh', 1, g.manifestHash, g.kind, g.credentialHash, scoped).available,
+    ).toBe(false);
+    expect(a.reserve({ ...r, key: 'third', conservativeConcurrency: true })).toBeTruthy();
+    expect(b.reserve({ ...r, key: 'fourth', conservativeConcurrency: true })).toBeNull();
+    expect(b.reserve({ ...r, key: 'bg', conservativeConcurrency: true, background: true })).toBeNull();
+    expect(a.settle(first, 3n, grant.proof)).toBe(true);
+    expect(b.reserve({ ...r, key: 'next' })).toBeNull();
+  }));
+
 test('conservative approval carries debits, blocks unknown sends and cannot survive suspension', () =>
   fixture((a, b) => {
     const id = a.reserve(request)!;

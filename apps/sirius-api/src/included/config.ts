@@ -14,6 +14,10 @@ const provider = z.strictObject({
   apiKeyRef: z.enum(['$SIRIUS_INCLUDED_O', '$SIRIUS_INCLUDED_A']),
   mode: z.enum(['STRICT_INCLUDED_ONLY', 'CONSERVATIVE_INCLUDED_ONLY', 'DISABLED']),
   generation: z.int().positive(),
+  // Per-pool upstream concurrency. Shipping defaults keep single-flight pools byte-identical.
+  maxActive: z.int().min(1).max(16).default(1),
+  // Conservative pools stay single-flight unless this opt-in lets them admit up to maxActive.
+  conservativeConcurrency: z.boolean().default(false),
   models: z
     .array(
       z.strictObject({

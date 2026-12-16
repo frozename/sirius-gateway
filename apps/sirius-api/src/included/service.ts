@@ -71,6 +71,8 @@ export class IncludedService {
                   conservative: client.classification === 'project-source',
                   background: client.background === true,
                   limit: BigInt(client.limitNanos),
+                  maxActive: p.maxActive,
+                  conservativeConcurrency: p.conservativeConcurrency,
                 }
               : undefined,
           );
@@ -100,6 +102,8 @@ export class IncludedService {
                             conservative: c.classification === 'project-source',
                             background: c.background === true,
                             limit: BigInt(c.limitNanos),
+                            maxActive: p.maxActive,
+                            conservativeConcurrency: p.conservativeConcurrency,
                           },
                         );
                     return (
@@ -123,8 +127,10 @@ export class IncludedService {
           };
         });
         if (route === 'status') return Response.json({ schemaVersion: 1, pools });
-        const resources = providers.flatMap((p, i) =>
-          p.models.flatMap((m) =>
+        const resources = providers.flatMap((p, i) => {
+          const report = ledger.audit(p.poolId);
+          const open = 'openAttempts' in report ? report.openAttempts : 0;
+          return p.models.flatMap((m) =>
             m.publicModelIds
               .filter((id) => client!.aliases.includes(id))
               .map((resource) => {
@@ -135,13 +141,13 @@ export class IncludedService {
                   protocol: m.protocol,
                   group: digest(p.poolId).slice(0, 16),
                   availability: available ? 'available' : 'unavailable',
-                  maxConcurrency: 1,
-                  freeSlots: available ? 1 : 0,
+                  maxConcurrency: p.maxActive,
+                  freeSlots: available ? Math.max(0, p.maxActive - open) : 0,
                   eligibleForBackgroundWork: available && client!.background === true,
                 };
               }),
-          ),
-        );
+          );
+        });
         return Response.json({ schemaVersion: 1, validUntil: Date.now() + 30000, resources });
       }
       if (
@@ -212,7 +218,8 @@ export class IncludedService {
         digest: digest(payload.wire),
         cap: bound(model, payload.max),
         limit: BigInt(client.limitNanos),
-        maxActive: 1,
+        maxActive: provider.maxActive,
+        conservativeConcurrency: provider.conservativeConcurrency,
         background: client.background === true,
       });
       if (!id) return refuse(409, 'admission_refused');
