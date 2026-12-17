@@ -35,6 +35,9 @@ describe('agentic kit rehearsal', () => {
     expect(r.err).not.toContain('FAIL');
     expect(r.code).toBe(0);
     for (const n of [1, 2, 3, 4, 5, 6]) expect(r.out).toMatch(new RegExp('^PASS ' + n + ' ', 'm'));
+    expect(r.out).toMatch(/^PASS R /m);
+    // The supervision-stop path returns the pool id to service through reinstate.
+    expect(r.out).toContain('-> reinstate -> authorize-conservative -> next call settled');
     expect(r.out).toMatch(/^RESULT PASS$/m);
     expect(r.out).not.toContain(dir);
   }, 60000);
@@ -107,6 +110,41 @@ describe('agentic kit rehearsal', () => {
     expect(bad.code).not.toBe(0);
     expect(bad.out + bad.err).toMatch(/exactly one serviceable openai pool \(found 2/);
   }, 120000);
+
+  test('a supervision stop the owner reinstated no longer retires the pool id', async () => {
+    const path = join(dir, 'reinstated.db');
+    copyFileSync(copy, path);
+    const db = new Database(path, { readwrite: true });
+    try {
+      const st = JSON.parse(
+        db
+          .query<{ statement: string }, []>("SELECT statement FROM pools WHERE pool='review-a'")
+          .get()!.statement,
+      );
+      db.run('INSERT INTO pools(pool,statement,stopped) VALUES (?,?,1)', [
+        'retired-a',
+        JSON.stringify({ ...st, poolId: 'retired-a', lot: 'retired' }),
+      ]);
+      const stop = db.run('INSERT INTO history(pool,action,at,detail) VALUES (?,?,?,?)', [
+        'retired-a',
+        'stop',
+        Date.now(),
+        JSON.stringify('unconfirmed after transport deadline'),
+      ]).lastInsertRowid;
+      db.run('INSERT INTO history(pool,action,at,detail) VALUES (?,?,?,?)', [
+        'retired-a',
+        'reinstate',
+        Date.now(),
+        JSON.stringify({ covers: [Number(stop)], revision: st.revision }),
+      ]);
+    } finally {
+      db.close();
+    }
+    // Now two serviceable openai pools: the run fails closed.
+    const r = await run(['--ledger', path, '--live', live]);
+    expect(r.code).not.toBe(0);
+    expect(r.out + r.err).toMatch(/exactly one serviceable openai pool \(found 2/);
+  }, 60000);
 
   test('refuses when the live path is unknown', async () => {
     const r = await run(['--ledger', copy]);
