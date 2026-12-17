@@ -13,7 +13,7 @@ env -i HOME="$d" PATH="$PATH" NODE_ENV=test SIRIUS_LOG_LEVEL=silent \
   bun --no-install --no-env-file --preload "$f/loopback.ts" "$f/joined.ts" "$LLAMA" "$PEN" "$PI"
 ```
 
-Keep the disposable directory private and discard after inspection. It contains only test profiles, synthetic prompts, random test credentials and a disposable ledger. The driver first captures the synthetic request per protocol against a local substitute. It then repeats both via real StdioAcpAdapter and Pi, llamactl startAgentServer, Sirius Nest/Fastify using createE2eApp and the native handler, with synthetic terminal SSE. Only standard text events are tested for the public seats; a final phase replays a captured two-turn client-side tool loop per route on a second ledger against CONSERVATIVE pools and project-source `agentic` clients, settling both turns. The legacy provider registry is mocked. The joined harness uses the Pi model/settings templates and directly constructs adapter options. The separate Penumbra tests exercise seat rendering and cancellation.
+Keep the disposable directory private and discard after inspection. It contains only test profiles, synthetic prompts, random test credentials and a disposable ledger. The driver first captures the synthetic request per protocol against a local substitute. It then repeats both via real StdioAcpAdapter and Pi, llamactl startAgentServer, Sirius Nest/Fastify using createE2eApp and the native handler, with synthetic terminal SSE. Only standard text events are tested for the public seats; a final agentic tool-loop phase replays a captured three-turn client-side tool loop per route on a second ledger against CONSERVATIVE pools and project-source `agentic` clients at the kit exposure (review tier, `maxOutput` 4096), settling every turn, then checks that an identical resend gets 409 and a secret-shaped tool result gets 403 without touching the ledger. The legacy provider registry is mocked. The joined harness uses the Pi model/settings templates and directly constructs adapter options. The separate Penumbra tests exercise seat rendering and cancellation.
 
 Observed on arm64 macOS, bases Sirius 7ff4c1d, llamactl bd565148, Penumbra 039c54c6f and Pi 88cedfdd, with worktree changes. Both returned APPROVED, two pools matched, six aliases loaded and both single-use permissions expired after consumption. Each mock settled 2,500 nanos and left zero held. A second synthetic consumer then exercises unique one-shot approvals on the same ledger. The harness asserts that no available alias remains after all approvals are spent.
 
@@ -79,7 +79,7 @@ Use `LLAMA`, `PEN` as above, and set `OUT` to a new absolute path. Run `sh docs/
 env -i HOME="$PWD" PATH=/usr/bin:/bin "$BUN" --no-install --no-env-file --preload ./loopback.ts rehearse.ts "$GATEWAY" "$PI_FLEET"
 ```
 
-The exact gateway digest is required before making a **copy** with the included route inserted before the /v1 guard. The harness never replaces the installed file. It uses throwaway ports, an empty worker map and a missing test kubeconfig. No worker is asked to switch. The test provider preload intercepts outbound fetch in the test Sirius process, with synthetic credentials only. Never load the test preload or test profiles in production. These are rehearsal artifacts. The harness exercises both protocols, exact settlement, reconciliation, exhausted permissions, failure isolation and restart of the original bundle on the disposable port. It leaves files private for inspection. Verify the independently running gateway's health before and after.
+The exact gateway digest is required before making a **copy** with the included route inserted before the /v1 guard. The harness never replaces the installed file. It uses throwaway ports, an empty worker map and a missing test kubeconfig. No worker is asked to switch. The test provider preload intercepts outbound fetch in the test Sirius process, with synthetic credentials only. Never load the test preload or test profiles in production. These are rehearsal artifacts. The harness exercises both protocols, exact settlement, reconciliation, exhausted permissions, failure isolation and restart of the original bundle on the disposable port. Its last phase, `agentic.ts`, starts a second disposable instance of the packaged bundle on its own throwaway port, ledger and policy, enrols two opted-in agentic clients at the review tier with synthetic balances, and drives a three-turn tool loop per protocol directly against the private listener: every turn reserves and settles, an identical resend gets 409, a secret-shaped tool result gets 403, and both pools end with zero open attempts. Only that instance sets `OFFLINE_AGENTIC=yes`, which lets the test provider preload answer tool-bearing bodies; the tool-free phases keep refusing them. The agentic phase needs no resident gateway and also runs on its own from the verified package directory: `env -i HOME="$PWD" PATH=/usr/bin:/bin "$BUN" --no-install --no-env-file --preload ./loopback.ts agentic.ts`. It leaves files private for inspection. Verify the independently running gateway's health before and after.
 
 Production needs an independently installed runtime directory with only the intended artifacts, protected configuration, account evidence, service supervision and reviewed change window. The candidate's local fallback is inherited from the installed bundle unchanged. Do not regenerate the live wrapper from old benchmark sources as they can name a different fallback port. Never install this patch over a different digest.
 
@@ -156,13 +156,83 @@ The schema stays a strict allowlist. Messages accepts `text`, `tool_use` and `to
 {"schemaVersion":1,"clients":[{"name":"agent-a","tokenHash":"<sha256 of private relay-to-Sirius token>","classification":"project-source","aliases":["anthropic-fast"],"projects":["approved-project"],"limitNanos":"9000000000","maxOutput":4096,"approvals":[],"agentic":true,"allowFunctions":true},{"name":"agent-o","tokenHash":"<sha256 of private relay-to-Sirius token>","classification":"project-source","aliases":["openai-fast"],"projects":["approved-project"],"limitNanos":"9000000000","maxOutput":4096,"approvals":[],"agentic":true,"allowFunctions":true}]}
 ```
 
-Captured request shapes for both routes live in `offline/fixtures/agentic-*.json`, sanitized from a real Pi runtime. Because every turn re-reserves at the worst-case bound, an agentic seat needs usable headroom per turn on the same pool; the joined harness settles a two-turn loop per provider and asserts zero held afterwards.
+Captured request shapes for both routes live in `offline/fixtures/agentic-*.json`, sanitized from a real Pi runtime. Because every turn re-reserves at the worst-case bound, an agentic seat needs usable headroom per turn on the same pool; the joined harness settles a three-turn loop per provider at the review tier and asserts zero held after every turn.
 
 Import a verified statement with the existing admin entrypoint. The deployment must explicitly authorize the manifest and statement revision using authorize-conservative with the pool ID and a proof digest. The margin must cover the greater of USD 5 and ten percent of the whole grant plus one cent. Prior local debits remain deducted. A stop, a variance, an unconfirmed attempt, an expired statement or a changed manifest prevents use. A successful reservation precedes transport. Partial, missing or ambiguous usage leaves a durable hold. Local settlement alone leaves the provider paid delta unknown.
 
 For subsequent observations on the same lot, refresh-conservative accepts a protected JSON record on stdin, referencing the current revision and manifestHash. Supply the unchanged org and lot, observedAt in UTC milliseconds, remainingNanos as a decimal string, explicit autoRecharge false, exclusive true, pricesConfirmed true and proof as the digest of the new observation. Include excludedPrepaidNanos when applicable. Require a fresh observation after the last settlement. Never resubmit a previous observation with a newer timestamp. The updated revision has an evidence window of at most 24 hours from observation. The existing completion guard still applies. This does not renew an expired grant or reconcile an exact invoice.
 
 Check real provider balances and funding controls separately. No automated access to a consumer browser session is required or permitted by the service. Stop at a reporting gap. A paid route is never selected by this module.
+
+### Agentic client kit
+
+Opted-in agentic clients reach a pool only through a kit that swaps the bundle and the policy together, at a generation above the tier-raise kit. The kit itself (the policy with token hashes, client ids, projects and limits, the statements and balances, the relay entries) is assembled in the operator area outside this repository and applied by the owner at a terminal. This repository carries only generic tooling: the template `offline/agentic-kit/policy.template.json`, which encodes the reviewed exposure and leaves every owner value as a `<owner: ...>` placeholder, and the rehearsal below.
+
+Go-live exposure (owner decision, 17 December 2026):
+
+- Tier: the review aliases, `anthropic-review` and `openai-review`, at `maxOutput` 4096. `maxOutput` is raised only after one supervised agentic call settles cleanly, and a raise is a policy change shipped as a new kit.
+- Call cap: 25 POSTs per agentic process. The client side enforces it (the agentic seat profile caps inference POSTs per process); the gateway does not count calls. The gateway bounds spend through each client's `limitNanos` and the worst-case reservation of every turn.
+- Hold tolerance: small. Nothing auto-releases. The maestro reports durable holds daily and the owner resolves them at a terminal.
+- Kit clients: `"agentic": true`, `"allowFunctions": true`, one review alias each, `maxOutput` 4096, `approvals` empty. Token hashes, balances, client ids, projects and limits are never committed.
+
+At `maxOutput` 4096 every review-tier turn reserves its worst-case bound before transport: 5,311,440,000 nanodollars on `openai-review` and 2,540,960,000 on `anthropic-review`. The pool's usable amount and the client's `limitNanos` must cover one such hold at a time, and every turn of a tool loop needs it again.
+
+One agentic dispatch holds the provider's single in-flight slot for its whole duration. The limit stays 1: the kit changes neither `maxActive` nor `conservativeConcurrency`, and the capacity route keeps reporting `maxConcurrency` 1. Each turn holds the slot from its reservation until its settlement, and the turns of one dispatch run back to back, so while an agentic dispatch runs every other client of that pool, agentic or not, sees `freeSlots` 0 and its POST gets 409 `admission_refused`. Others can only slip in between turns. A turn that ends in a durable hold keeps the slot until the owner resolves it. Schedule agentic dispatches one at a time per provider.
+
+Durable holds. A provider failure after the reservation never settles and never releases:
+
+| Upstream outcome after reservation         | Caller sees                | Ledger                                               |
+| ------------------------------------------ | -------------------------- | ---------------------------------------------------- |
+| error status (for example 500)             | 502 `upstream_unconfirmed` | one open attempt holding the turn's worst-case bound |
+| 429                                        | 429 `provider_limited`     | one open attempt holding the turn's worst-case bound |
+| no answer within the 90 s transport limit  | 503 `included_unavailable` | one open attempt holding the turn's worst-case bound |
+| network failure                            | 503 `included_unavailable` | one open attempt holding the turn's worst-case bound |
+| refused before reservation (403, 409, 422) | the refusal                | nothing written                                      |
+
+The hold occupies the pool's only slot, so every later call on that pool gets 409 until it is resolved. A missing provider report is never proof of zero cost.
+
+Resolving a hold (owner at a terminal):
+
+1. `bun "$admin" suspend <pool>` and stop the agentic seat for that provider.
+2. `bun "$admin" history <pool>` to find the attempt ID; obtain the provider's final liability evidence for it.
+3. `bun "$admin" resolve <pool>` with `{"id":"<attempt>","actualNanos":"<final liability>","proof":"<sha256 of the evidence>"}` on stdin.
+4. Import a fresh statement observed after the suspension (higher revision, same generation and `manifestHash`) with `import`, then run `authorize-conservative <pool>`.
+5. `bun "$admin" audit <pool>` must show `state` `ready` and `openAttempts` 0.
+
+`authorize-conservative` refuses a pool whose history holds any stop other than an operator suspension: the supervision timer's stop for a hold unconfirmed after 120 s, a bound or settlement conflict, or a restore. With supervision running, a hold left until the daily report has normally been stopped by the timer, and then `resolve` still clears the hold but the pool ID cannot return to conservative dispatch; bringing the provider back needs a new pool ID through change control. Suspend promptly when the pool should return to service. The rehearsal exercises both paths.
+
+Applying the kit (owner at a terminal):
+
+1. Rehearse it on a backup copy of the live ledger (below) and keep the PASS record.
+2. Confirm the tier-raise kit is applied at generation N, the cost verdict or a named waiver, and the relay entries for the new clients.
+3. Install the bundle together with the kit inventory and policy at generation N+1. Until the next step every included reservation is refused, because the generation and manifest no longer match the ledger.
+4. For each pool: `manifest`, then `import` a fresh statement at generation N+1 carrying that `manifestHash`, then `authorize-conservative`.
+5. Place the agentic tokens and relay entries and enable the agentic seats.
+6. Run one supervised agentic call per provider and confirm it settled (`audit`: `openAttempts` 0) before wider use or any `maxOutput` raise.
+
+Rollback never uses `admin restore`:
+
+- Config-only: put back the generation N bundle, inventory and policy. The ledger stays at N+1, so every included reservation is refused with 409 and the agentic tokens get 401; nothing is written to the ledger. This is a fail-closed stop, not a return to service.
+- Forward revert: republish the prior policy at generation N+2, import a fresh statement at N+2 and run `authorize-conservative`. The prior clients are served again and the agentic tokens get 401. A pool with an open hold is not re-authorized until the hold is resolved.
+
+Rehearsal:
+
+```sh
+bun run rehearse:agentic-kit --ledger "$COPY" --live "$LIVE"
+```
+
+`$COPY` is a quiescent copy of the ledger, normally an `admin backup` archive. The rehearsal never writes to it: it copies it into a fresh private temporary directory, resets the archive's non-serving marker on that private copy only (this is not a restore), and runs in one process with synthetic provider credentials and a fake upstream in place of the provider transport, with network access refused. It refuses the configured live ledger (`SIRIUS_INCLUDED_DB` or `--live`, also through a symlink or hard link), a copy with SQLite sidecars beside it, a run where the live path is unknown, and an environment that carries provider credentials. It renders synthetic kit clients from the template, keeps the lot balances found on the copy and stops with FAIL when they cannot cover a review-tier hold. `--synthetic --ledger <new path in an owner-only directory>` first builds a synthetic post-tier-raise ledger and writes its `admin backup` archive to that path, then rehearses on it. `--keep` keeps the private working directory.
+
+It prints one line per pass criterion, a `RECORD` JSON line and `RESULT PASS` or `RESULT FAIL`, and exits non-zero on any failure:
+
+1. promote at generation N+1, then config-only rollback, then forward-revert rollback at N+2;
+2. each turn of a three-turn tool loop per protocol reserves and settles;
+3. an identical resend gives 409;
+4. a secret-shaped tool result gives 403 and leaves no attempt, no hold and no upstream call;
+5. each faulted upstream mode (500, 429, transport timeout, network failure), each on its own fork of the promoted copy, leaves exactly one open attempt holding the turn's worst-case bound, and the pool refuses the next call; the 90 s transport deadline is compressed inside the rehearsal process only;
+6. the rehearsal ledger ends with zero open attempts and each fault fork with exactly its documented hold.
+
+Two supporting drills are part of the record: S checks that one streaming agentic turn takes the pool's single slot from every client until it settles, and R runs the owner's resolution steps above, including the refused re-authorization after a supervision stop.
 
 ### Organization cost reports
 
