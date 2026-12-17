@@ -352,3 +352,25 @@ test(
     expect(refusal(l.reinstate(pool, evidence))).toMatch(/observed before stop/);
   }),
 );
+
+test(
+  'authorize-conservative clears only supervision stops, even if a reinstate event lists another stop',
+  fixture(async ({ l, restate, timerStop, raw }) => {
+    l.resolveHeld(pool, timerStop(), 9n, hex('8'));
+    const stops = l
+      .history(pool)
+      .filter((r) => (r as { action: string }).action === 'stop')
+      .map((r) => (r as { seq: number }).seq);
+    expect(stops).toHaveLength(2);
+    await tick();
+    restate();
+    // A forged event that covers the bound stop as well must not clear it.
+    raw(
+      "INSERT INTO history(pool,action,at,detail) VALUES (?,'reinstate',?,?)",
+      pool,
+      Date.now(),
+      JSON.stringify({ covers: stops, revision: 2 }),
+    );
+    expect(authorize(l, 2)).toBe(false);
+  }),
+);
