@@ -287,8 +287,10 @@ async function restate(pool: string, generation: number, expectAuthorized = true
   );
 }
 
-const fixture = async (route: Route, n: number) => {
-  const body = await Bun.file(offline + `/fixtures/agentic-${route}-turn${n}.json`).json();
+// series '' is the captured three-turn read loop; 'edit-' is Pi's four-turn
+// read, read, edit loop whose last turn replays an upstream reasoning item.
+const fixture = async (route: Route, n: number, series = '') => {
+  const body = await Bun.file(offline + `/fixtures/agentic-${route}-${series}turn${n}.json`).json();
   body.model = route === 'messages' ? ALIAS.anthropic : ALIAS.openai;
   return body;
 };
@@ -489,17 +491,27 @@ try {
   // 2. Multi-turn tool loops: every turn is its own reservation and settles.
   current = '2';
   for (const [route, kind, token, marker] of ROUTES) {
-    for (const n of [1, 2, 3]) {
-      const before = count('attempts');
-      const r = await call(route, token, await fixture(route, n));
-      must(r.status === 200, `${route} turn ${n}: HTTP ${r.status}`);
-      must(r.text.includes(n === 1 ? marker : 'APPROVED'), `${route} turn ${n}: unexpected frames`);
-      must(count('attempts') === before + 1, `${route} turn ${n}: no reservation`);
-      must(openAttempts().length === 0, `${route} turn ${n}: not settled`);
+    for (const [series, turns] of [
+      ['', [1, 2, 3]],
+      ['edit-', [1, 2, 3, 4]],
+    ] as const) {
+      const label = series ? 'read, read, edit loop' : 'read loop';
+      for (const n of turns) {
+        const before = count('attempts');
+        const r = await call(route, token, await fixture(route, n, series));
+        const at = `${route} ${label} turn ${n}`;
+        must(r.status === 200, `${at}: HTTP ${r.status}`);
+        must(r.text.includes(n === 1 ? marker : 'APPROVED'), `${at}: unexpected frames`);
+        must(count('attempts') === before + 1, `${at}: no reservation`);
+        must(openAttempts().length === 0, `${at}: not settled`);
+      }
+      const a = audit(pools[kind]);
+      must(a.heldNanos === '0' && a.openAttempts === 0, kind + ' holds after the loop');
+      record(
+        '2',
+        `${route} ${label}: ${turns.length} turns reserved and settled (spent ${a.spentNanos}, held 0)`,
+      );
     }
-    const a = audit(pools[kind]);
-    must(a.heldNanos === '0' && a.openAttempts === 0, kind + ' holds after the loop');
-    record('2', `${route}: 3 turns reserved and settled (spent ${a.spentNanos}, held 0)`);
   }
   pass('2');
 
