@@ -1,0 +1,115 @@
+// Generic helpers for the opted-in agentic client kit. The kit itself (token
+// hashes, balances, client ids) never lives in this repository; the template
+// carries the reviewed exposure values and owner placeholders only.
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import { z } from 'zod';
+
+// Owner decision, 2026-12-17: review tier at maxOutput 4096 (raised only after
+// one supervised agentic call settles cleanly), 25 POSTs per agentic process,
+// and the single in-flight slot per provider stays at one.
+export const EXPOSURE = {
+  tier: 'review',
+  maxOutput: 4096,
+  callCapPerProcess: 25,
+  singleInFlightLimit: 1,
+} as const;
+
+const placeholder = z.string().regex(/^<owner: [^<>]+>$/);
+const client = z.strictObject({
+  name: placeholder,
+  tokenHash: placeholder,
+  classification: z.literal('project-source'),
+  aliases: z.tuple([z.string().regex(new RegExp('^[a-z]+-' + EXPOSURE.tier + '$'))]),
+  projects: z.array(placeholder).min(1),
+  limitNanos: placeholder,
+  maxOutput: z.literal(EXPOSURE.maxOutput),
+  approvals: z.array(z.never()).length(0),
+  agentic: z.literal(true),
+  allowFunctions: z.literal(true),
+});
+const template = z.strictObject({
+  kit: z.literal('agentic-clients'),
+  exposure: z.strictObject({
+    tier: z.literal(EXPOSURE.tier),
+    maxOutput: z.literal(EXPOSURE.maxOutput),
+    maxOutputRaise: z.string().min(1),
+    callCapPerProcess: z.literal(EXPOSURE.callCapPerProcess),
+    singleInFlightLimit: z.literal(EXPOSURE.singleInFlightLimit),
+    holdTolerance: z.string().min(1),
+    holdResolution: z.string().min(1),
+  }),
+  clients: z.array(client).min(1),
+});
+export type Template = z.infer<typeof template>;
+
+export function checkTemplate(raw: unknown): Template {
+  const t = template.parse(raw);
+  const aliases = t.clients.map((c) => c.aliases[0]);
+  if (new Set(aliases).size !== aliases.length) throw Error('one agentic client per alias');
+  return t;
+}
+
+// Fill the owner placeholders. In this repository only the rehearsal calls
+// this, with synthetic values; the real kit is rendered in the operator area.
+export function renderClients(
+  t: Template,
+  values: { names: string[]; tokenHashes: string[]; limitNanos: string; project: string },
+) {
+  if (values.names.length !== t.clients.length || values.tokenHashes.length !== t.clients.length)
+    throw Error('one name and token hash per kit client');
+  return t.clients.map((c, i) => ({
+    ...c,
+    name: values.names[i]!,
+    tokenHash: values.tokenHashes[i]!,
+    projects: c.projects.map(() => values.project),
+    limitNanos: values.limitNanos,
+    approvals: [] as never[],
+  }));
+}
+
+// The rehearsal only ever works on a private copy of a quiescent ledger copy.
+// It refuses the configured live ledger however it is reached (same path,
+// symlink or hard link), a copy that still has SQLite sidecars beside it (a
+// writer may hold it open), and any run where the live path is not known.
+export function refuseLive(copy: string, live: string | undefined): string | undefined {
+  if (!isAbsolute(copy)) return 'ledger copy path must be absolute';
+  if (!live) return 'the configured live ledger path is unknown: set SIRIUS_INCLUDED_DB or --live';
+  if (resolve(copy) === resolve(live)) return 'refusing the configured live ledger';
+  if (existsSync(live)) {
+    if (existsSync(copy)) {
+      if (realpathSync(copy) === realpathSync(live)) return 'refusing the configured live ledger';
+      const a = statSync(copy),
+        b = statSync(live);
+      if (a.dev === b.dev && a.ino === b.ino) return 'refusing a hard link to the live ledger';
+    }
+  }
+  for (const suffix of ['-wal', '-shm', '-journal'])
+    if (lstatSync(copy + suffix, { throwIfNoEntry: false }))
+      return 'ledger copy has a ' + suffix.slice(1) + ' sidecar; copy a quiescent backup instead';
+  return undefined;
+}
+
+export interface Args {
+  ledger: string;
+  live: string | undefined;
+  synthetic: boolean;
+  keep: boolean;
+}
+export function parseArgs(argv: string[]): Args {
+  const out: Args = { ledger: '', live: undefined, synthetic: false, keep: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--ledger' || a === '--live') {
+      const v = argv[++i];
+      if (!v) throw Error(a + ' needs a path');
+      if (a === '--ledger') out.ledger = v;
+      else out.live = v;
+    } else if (a === '--synthetic') out.synthetic = true;
+    else if (a === '--keep') out.keep = true;
+    else throw Error('unexpected argument ' + a);
+  }
+  if (!out.ledger)
+    throw Error('usage: rehearse --ledger <copy> [--live <path>] [--synthetic] [--keep]');
+  return out;
+}

@@ -14,7 +14,8 @@
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
-    "format": "bunx prettier --write \"**/*.{ts,json,md}\""
+    "format": "bunx prettier --write \"**/*.{ts,json,md}\"",
+    "rehearse:agentic-kit": "bun --no-env-file docs/contracts/managed-inference/v1/offline/agentic-kit/rehearse.ts"
   },
   "devDependencies": {
     "@nestjs/common": "^11.1.0",

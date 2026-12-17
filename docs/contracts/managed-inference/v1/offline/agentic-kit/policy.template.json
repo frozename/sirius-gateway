@@ -1,0 +1,38 @@
+{
+  "kit": "agentic-clients",
+  "exposure": {
+    "tier": "review",
+    "maxOutput": 4096,
+    "maxOutputRaise": "only after one supervised agentic call settles cleanly",
+    "callCapPerProcess": 25,
+    "singleInFlightLimit": 1,
+    "holdTolerance": "small; the maestro reports durable holds daily",
+    "holdResolution": "owner at a terminal; nothing auto-releases"
+  },
+  "clients": [
+    {
+      "name": "<owner: agentic client id for the anthropic pool>",
+      "tokenHash": "<owner: sha256 of the private relay-to-Sirius token>",
+      "classification": "project-source",
+      "aliases": ["anthropic-review"],
+      "projects": ["<owner: approved project id>"],
+      "limitNanos": "<owner: per-client limit in nanodollars>",
+      "maxOutput": 4096,
+      "approvals": [],
+      "agentic": true,
+      "allowFunctions": true
+    },
+    {
+      "name": "<owner: agentic client id for the openai pool>",
+      "tokenHash": "<owner: sha256 of the private relay-to-Sirius token>",
+      "classification": "project-source",
+      "aliases": ["openai-review"],
+      "projects": ["<owner: approved project id>"],
+      "limitNanos": "<owner: per-client limit in nanodollars>",
+      "maxOutput": 4096,
+      "approvals": [],
+      "agentic": true,
+      "allowFunctions": true
+    }
+  ]
+}
