@@ -5,6 +5,7 @@ const targets = ['https://api.anthropic.com/v1/messages', 'https://api.openai.co
 globalThis.fetch = Object.assign(async (v, opts) => {
   if (!targets.includes(String(v))) throw Error('offline');
   const body = JSON.parse(String(opts.body));
-  if (body.tools?.length) throw Error('tools');
+  // Only the disposable agentic instance (agentic.ts) may send tool loops.
+  if (body.tools?.length && process.env.OFFLINE_AGENTIC !== 'yes') throw Error('tools');
   return fake(body);
 }, fetch);

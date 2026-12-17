@@ -1,5 +1,6 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { agenticRoundTrip } from './agentic';
 const hash = (v) => createHash('sha256').update(v).digest('hex');
 const pkg = import.meta.dir;
 const [gateway, pi] = process.argv.slice(2);
@@ -224,6 +225,7 @@ try {
   await ready(base);
   if ((await cap()).status !== 404) throw Error('rollback');
   console.log('PASS disabled after rollback, original health available, no live bindings');
+  for (const line of await agenticRoundTrip(pkg, dir)) console.log(line);
 } finally {
   for (const p of workers) await stop(p);
 }

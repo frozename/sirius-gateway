@@ -17,6 +17,7 @@ fi
 mkdir "$OUT"
 f=docs/contracts/managed-inference/v1
 cp "$f/disabled.yaml" "$f/offline/events.ts" "$f/offline/loopback.ts" "$f"/offline/mini/*.ts "$OUT"
+cp "$f"/offline/fixtures/agentic-*.json "$OUT"
 cp "$PEN"/docs/included-inference/*.json "$PEN"/docs/included-inference/launch.sh "$OUT"
 bundle() {
   bun build "$1" --target bun --outfile "$2" --define 'process.env.NODE_ENV="production"' --define "SIRIUS_BUILD_COMMIT='$commit'" \
