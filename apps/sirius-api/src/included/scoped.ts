@@ -240,6 +240,29 @@ const openaiToken = z.string().regex(new RegExp('^' + token + '{1,64}$'));
 // confirmed by the client; the 64-character total ceiling stays an assumption.
 const openaiCallItemId = z.string().regex(new RegExp('^fc_' + token + '{1,61}$'));
 const openaiMessageItemId = z.string().regex(new RegExp('^msg_' + token + '{1,61}$'));
+// Reasoning item ids are rs_* in deployed-client traffic; the same 64-character
+// ceiling applies.
+const openaiReasoningItemId = z.string().regex(new RegExp('^rs_' + token + '{1,61}$'));
+// The OpenAI upstream returns a reasoning output item even when Pi's thinking
+// level is off, and Pi replays that item verbatim (store false, so it is
+// stateless) ahead of the assistant output it preceded. Only that replayed
+// shape is admitted: rs_ id, summary_text parts, optional reasoning_text parts
+// and optional encrypted_content; anything else in or around it is refused.
+// Decision: the gateway cannot inspect encrypted_content, so it can never
+// prove the item carries only approved context (a client could replay one
+// minted for another transcript). agenticBody therefore drops every reasoning
+// item before forwarding, and the upstream reasons afresh; store false keeps
+// that a valid request. The bound below only limits parsing work.
+const MAX_ENCRYPTED_REASONING = 131072;
+const reasoningPart = (type: 'summary_text' | 'reasoning_text') =>
+  z.strictObject({ type: z.literal(type), text: z.string().max(96000) });
+const reasoningItem = z.strictObject({
+  type: z.literal('reasoning'),
+  id: openaiReasoningItemId,
+  summary: z.array(reasoningPart('summary_text')).max(32),
+  content: z.array(reasoningPart('reasoning_text')).max(32).optional(),
+  encrypted_content: z.string().min(1).max(MAX_ENCRYPTED_REASONING).optional(),
+});
 // Pi replays arguments as JSON.stringify of the parsed tool input, so a
 // replayed call always carries a non-empty JSON object; an empty string,
 // a scalar or an array never appears in captured Pi traffic and is refused
@@ -256,7 +279,24 @@ const jsonArguments = z
       return false;
     }
   }, 'arguments must be a JSON object');
+// Anthropic can return a thinking block even when the request never enabled
+// thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
+// Only that replayed shape is admitted. The opaque signature/data is bounded
+// only to limit parsing work: it is dropped before scanning or forwarding, so
+// base64-looking content cannot false-positive the secret scan.
+const MAX_THINKING_OPAQUE = 131072;
+const thinkingBlock = z.strictObject({
+  type: z.literal('thinking'),
+  thinking: z.string().max(96000),
+  signature: z.string().max(MAX_THINKING_OPAQUE),
+});
+const redactedThinkingBlock = z.strictObject({
+  type: z.literal('redacted_thinking'),
+  data: z.string().min(1).max(MAX_THINKING_OPAQUE),
+});
 const aBlock = z.discriminatedUnion('type', [
+  thinkingBlock,
+  redactedThinkingBlock,
   z.strictObject({
     type: z.literal('text'),
     text: z.string().min(1).max(96000),
@@ -354,7 +394,7 @@ const anthropicAgentic = z
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
-        if (b.cache_control) breakpoints++;
+        if ('cache_control' in b && b.cache_control) breakpoints++;
         if (b.type === 'text' && blank(b.text))
           ctx.addIssue({ code: 'custom', message: 'blank text' });
         if (b.type === 'tool_use') {
@@ -393,7 +433,9 @@ const anthropicAgentic = z
         msg.content.some(
           (b) =>
             (b.type === 'tool_use' && msg.role !== 'assistant') ||
-            (b.type === 'tool_result' && msg.role !== 'user'),
+            (b.type === 'tool_result' && msg.role !== 'user') ||
+            ((b.type === 'thinking' || b.type === 'redacted_thinking') &&
+              msg.role !== 'assistant'),
         )
       )
         ctx.addIssue({ code: 'custom', message: 'misplaced block' });
@@ -457,6 +499,7 @@ const oItem = z.union([
     call_id: openaiToken,
     output: z.union([z.string().max(96000), z.array(toolText('input_text')).min(1).max(32)]),
   }),
+  reasoningItem,
 ]);
 const openaiAgentic = z
   .strictObject({
@@ -538,8 +581,12 @@ const openaiAgentic = z
         if (seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
         else seen.add(item.call_id);
       }
-      // One uniqueness set spans function_call and message item ids alike.
-      if (item.type === 'function_call' || item.type === 'message') {
+      // A replayed reasoning item always precedes the assistant output it
+      // belongs to, so it is never the final input item.
+      if (item.type === 'reasoning' && i === body.input.length - 1)
+        ctx.addIssue({ code: 'custom', message: 'trailing reasoning item' });
+      // One uniqueness set spans function_call, message and reasoning item ids.
+      if (item.type === 'function_call' || item.type === 'message' || item.type === 'reasoning') {
         const id = 'id' in item ? item.id : undefined;
         if (id !== undefined) {
           if (itemIds.has(id)) ctx.addIssue({ code: 'custom', message: 'duplicate item id' });
@@ -583,7 +630,49 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
-  else wire.system[0].text = system;
+  else {
+    wire.system[0].text = system;
+    // Pi can replay thinking or redacted_thinking even though the agentic
+    // body never enables thinking (see thinkingBlock). Neither opaque value
+    // is scanned or forwarded. Admission has already enforced user boundaries
+    // and strict alternation, so removing an assistant message emptied by
+    // this drop would always leave adjacent user messages; no valid
+    // drop-the-message case exists. Refuse that shape instead of forwarding
+    // empty assistant content or deleting user context.
+    if (
+      wire.messages.some((msg) =>
+        msg.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
+      )
+    ) {
+      let emptied = false;
+      wire.messages = wire.messages.map((msg) => {
+        const content = msg.content.filter(
+          (b) => b.type !== 'thinking' && b.type !== 'redacted_thinking',
+        );
+        if (content.length === 0) emptied = true;
+        return { ...msg, content };
+      });
+      if (emptied) throw Error('thinking-only assistant message');
+    }
+    // prepare() passes this field through on the messages wire. Since the
+    // replay is dropped, the upstream must not require thinking state from
+    // the prior turn or emit another thinking block for the next one.
+    Object.assign(wire, { thinking: { type: 'disabled' } });
+  }
+  // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
+  // upstream pairs replayed function_call and message item ids with the
+  // reasoning item that preceded them, so once any reasoning item is dropped
+  // the item ids go too; call_id alone pairs each call with its output.
+  if ('input' in wire && wire.input.some((item) => 'type' in item && item.type === 'reasoning'))
+    wire.input = wire.input
+      .filter((item) => !('type' in item && item.type === 'reasoning'))
+      .map((item) => {
+        if (!('type' in item) || (item.type !== 'function_call' && item.type !== 'message'))
+          return item;
+        const copy = { ...item };
+        delete copy.id;
+        return copy;
+      });
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so the decoded argument values are scanned too. The
   // schema already guarantees these parse as objects. A credential can also

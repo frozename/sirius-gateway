@@ -1002,3 +1002,189 @@ test('a delta cannot replace input or cache usage with smaller counters', async 
     ).toThrow();
   }
 });
+
+test('agentic seats complete Pi edit loops that replay reasoning or thinking', async () => {
+  const app = await createE2eApp();
+  const dir = mkdtempSync(tmpdir() + '/sirius-');
+  const old = { ...process.env };
+  const agentA = crypto.randomUUID(),
+    agentO = crypto.randomUUID();
+  const path = dir + '/inventory.yaml';
+  const vector = readFileSync(
+    resolve(import.meta.dir, '../../../../docs/contracts/managed-inference/v1/disabled.yaml'),
+    'utf8',
+  );
+  const fixture = (name: string) =>
+    Bun.file(
+      resolve(
+        import.meta.dir,
+        '../../../../docs/contracts/managed-inference/v1/offline/fixtures/' + name,
+      ),
+    ).json();
+  const turns = (route: string) =>
+    Promise.all([1, 2, 3, 4].map((n) => fixture(`agentic-${route}-edit-turn${n}.json`)));
+  const [m, o] = await Promise.all([turns('messages'), turns('responses')]);
+  const db = new Ledger(dir + '/ledger', true);
+  const client = (name: string, token: string, alias: string) => ({
+    name,
+    classification: 'project-source',
+    tokenHash: digest(token),
+    projects: ['approved-project'],
+    aliases: [alias],
+    limitNanos: '9000000000',
+    maxOutput: 4096,
+    approvals: [],
+    agentic: true,
+    allowFunctions: true,
+  });
+  try {
+    Object.assign(process.env, {
+      LLAMACTL_PROVIDERS_FILE: path,
+      SIRIUS_INCLUDED_ENABLE: '1',
+      SIRIUS_INCLUDED_POLICY: dir + '/policy',
+      SIRIUS_INCLUDED_DB: dir + '/ledger',
+      SIRIUS_INCLUDED_O: crypto.randomUUID(),
+      SIRIUS_INCLUDED_A: crypto.randomUUID(),
+      SIRIUS_INCLUDED_STATUS_TOKEN: crypto.randomUUID(),
+    });
+    writeFileSync(path, vector.replaceAll('DISABLED', 'CONSERVATIVE_INCLUDED_ONLY'));
+    writeFileSync(
+      dir + '/policy',
+      JSON.stringify({
+        schemaVersion: 1,
+        clients: [
+          client('agent-a', agentA, 'anthropic-fast'),
+          client('agent-o', agentO, 'openai-fast'),
+        ],
+      }),
+    );
+    const server = app.getHttpAdapter().getInstance();
+    const send = (route: string, payload: unknown, auth: string) =>
+      server.inject({
+        method: 'POST',
+        url: '/included/v1/' + route,
+        headers: { authorization: 'Bearer ' + auth },
+        payload,
+      });
+    const forwarded: string[] = [];
+    Object.assign(app.get(IncludedService), {
+      send: async (_url: string, init: RequestInit) => {
+        forwarded.push(String(init.body));
+        return fake(JSON.parse(String(init.body)));
+      },
+    });
+    const config = loadIncluded();
+    const now = Date.now();
+    for (const p of config.providers) {
+      expect(
+        db.importGrant({
+          credentialHash: digest(process.env[p.apiKeyRef.slice(1)]!),
+          poolId: p.poolId,
+          kind: p.kind,
+          org: 'org',
+          lot: 'december',
+          generation: 1,
+          revision: 1,
+          issuedAt: now - 1000,
+          observedAt: now,
+          expiresAt: now + 86400000,
+          evidenceUntil: now + 3600000,
+          grantNanos: '10000000000',
+          remainingNanos: '10000000000',
+          limitNanos: '9000000000',
+          marginNanos: '5010000000',
+          externalNanos: '0',
+          proof: 'b'.repeat(64),
+          manifestHash: config.manifestHash,
+          isolated: true,
+          noPaidLiability: true,
+          autoRecharge: false,
+          noPurchasedFunds: true,
+          exclusive: true,
+          pricesConfirmed: true,
+        }),
+      ).toBe(true);
+      expect(
+        db.authorizeConservative(p.poolId, {
+          revision: 1,
+          manifestHash: config.manifestHash,
+          proof: 'b'.repeat(64),
+        }),
+      ).toBe(true);
+    }
+    // Refusals first, so the accepted loop below is not a resend of them: a
+    // secret in the edit's tool result stays 403, a reasoning item outside the
+    // replayed shape stays 422, and neither reaches the upstream or the ledger.
+    const secret = structuredClone(o[3]);
+    secret.input.at(-1).output = 'Successfully replaced\nBearer ' + 'x'.repeat(24);
+    const tampered = structuredClone(o[3]);
+    tampered.input.find((i: { type?: string }) => i.type === 'reasoning').note = 'unknown';
+    const unknownItem = structuredClone(o[3]);
+    unknownItem.input.splice(2, 0, {
+      type: 'item_reference',
+      id: 'rs_' + 'c'.repeat(50),
+    });
+    for (const [body, status, code] of [
+      [secret, 403, 'unapproved_input'],
+      [tampered, 422, 'unsupported_request'],
+      [unknownItem, 422, 'unsupported_request'],
+    ] as const) {
+      const res = await send('responses', body, agentO);
+      expect(res.statusCode).toBe(status);
+      expect(res.json().error.code).toBe(code);
+    }
+    expect(forwarded).toHaveLength(0);
+    for (const [route, bodies, token] of [
+      ['messages', m, agentA],
+      ['responses', o, agentO],
+    ] as const) {
+      for (const [i, body] of bodies.entries()) {
+        const res = await send(route, body, token);
+        expect(res.statusCode).toBe(200);
+        expect(res.body).toContain(
+          i === 0 ? (route === 'messages' ? 'tool_use' : 'function_call') : 'APPROVED',
+        );
+      }
+    }
+    expect(forwarded).toHaveLength(8);
+    // The messages turn that replayed thinking reached the upstream with both
+    // edit calls and results intact, the opaque signature dropped, and thinking
+    // explicitly disabled so the upstream does not require the replay.
+    const messagesReplay = JSON.parse(forwarded[m.length - 1]!);
+    expect(messagesReplay.thinking).toEqual({ type: 'disabled' });
+    expect(forwarded[m.length - 1]).not.toContain('ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=');
+    for (const msg of messagesReplay.messages)
+      for (const b of msg.content)
+        expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+    expect(messagesReplay.messages[5].content.map((b: { type?: string }) => b.type)).toEqual([
+      'tool_use',
+      'tool_use',
+    ]);
+    // The responses turn that replayed reasoning reached the upstream with
+    // its calls and outputs intact and the opaque reasoning dropped.
+    const last = JSON.parse(forwarded.at(-1)!);
+    expect(forwarded.at(-1)).not.toContain('encrypted_content');
+    expect(last.input.map((i: { type?: string; role?: string }) => i.type ?? i.role)).toEqual([
+      'system',
+      'user',
+      'function_call',
+      'function_call_output',
+      'function_call',
+      'function_call_output',
+      'function_call',
+      'function_call_output',
+    ]);
+    expect(forwarded.at(-1)).toContain('Successfully replaced 1 block(s)');
+    for (const pool of ['review-a', 'review-b']) {
+      const audit = auditOf(db, pool);
+      expect(audit.openAttempts).toBe(0);
+      expect(audit.heldNanos).toBe('0');
+    }
+  } finally {
+    db.close();
+    for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
+    Object.assign(process.env, old);
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
