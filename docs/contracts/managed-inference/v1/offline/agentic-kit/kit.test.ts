@@ -180,6 +180,16 @@ describe('live ledger refusal', () => {
     ).toMatch(/refusing the configured live ledger/);
     expect(normalizePath(join(linked, 'a', 'b.db'))).toBe(normalizePath(join(dir, 'a', 'b.db')));
   });
+  test('refuses a path that differs from the live path only in letter case', () => {
+    // On a case-insensitive volume these name the same file even while it is
+    // absent, so neither realpath nor the inode check can catch it.
+    expect(
+      refuseLive(join(dir, 'GHOST-CASE.db'), join(dir, 'ghost-case.db'), { allowAbsent: true }),
+    ).toMatch(/refusing the configured live ledger/);
+    expect(
+      refuseLive(join(dir, 'ghost-case.db'), join(dir, 'Ghost-Case.DB'), { allowAbsent: true }),
+    ).toMatch(/refusing the configured live ledger/);
+  });
   test('refuses a relative live path', () => {
     expect(refuseLive(copy, 'live.db')).toMatch(/must be absolute/);
     expect(refuseLive(copy, 'live.db', { allowAbsent: true })).toMatch(/must be absolute/);
