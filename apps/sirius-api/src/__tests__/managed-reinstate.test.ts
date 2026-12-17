@@ -97,7 +97,7 @@ test('owner reinstates a supervision-stopped pool id end to end through the admi
       poolId: pool,
       generation: 1,
       manifestHash,
-      model: 'gpt-6-luna',
+      model: 'openai-fast',
       consumer: 'agent',
       key: k,
       digest: digest(k),
