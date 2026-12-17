@@ -246,7 +246,7 @@ function statement(pool: string) {
 // The owner's apply step for one pool at the current configuration: a fresh
 // statement at the configured generation and manifest, then the conservative
 // authorization. Balances stay those of the copy's lot.
-async function restate(pool: string, generation: number) {
+async function restate(pool: string, generation: number, expectAuthorized = true) {
   const { manifestHash } = loadIncluded();
   const { credentialHash: _, ...cur } = statement(pool);
   const expected = audit(pool).expectedRemainingNanos;
@@ -268,13 +268,18 @@ async function restate(pool: string, generation: number) {
     admin(['import'], next) === true,
     pool + ': statement at generation ' + generation + ' refused',
   );
-  must(
+  const authorized =
     admin(['authorize-conservative', pool], {
       revision: next.revision,
       manifestHash,
       proof: digest('rehearsal permit ' + crypto.randomUUID()),
-    }) === true,
-    pool + ': conservative authorization refused (stops, variance or margin on the copy)',
+    }) === true;
+  must(
+    authorized === expectAuthorized,
+    pool +
+      (expectAuthorized
+        ? ': conservative authorization refused (stops, variance or margin on the copy)'
+        : ': conservative authorization unexpectedly granted'),
   );
 }
 
@@ -643,6 +648,35 @@ try {
     record(
       'R',
       'suspend -> resolve (actual = worst-case bound) -> fresh statement -> authorize-conservative -> next call settled',
+    );
+    // The same resolution after the supervision timer has already stopped the
+    // pool for an overdue hold. On this private fork only, the hold is aged
+    // past the 120 s supervision threshold instead of waiting for it.
+    process.env.SIRIUS_INCLUDED_DB = fork('supervised', errorFork.file);
+    {
+      const raw = new Database(process.env.SIRIUS_INCLUDED_DB, { readwrite: true, create: false });
+      raw.run('UPDATE attempts SET sent = sent - 180000 WHERE paid IS NULL');
+      raw.close();
+    }
+    const supervised = admin(['supervise', pool]) as Record<string, any>;
+    must(
+      supervised.alerts.includes('overdue') && supervised.state === 'suspended',
+      'supervision did not stop the pool for an overdue hold',
+    );
+    const [overdue] = openAttempts();
+    must(
+      admin(['resolve', pool], {
+        id: overdue!.id,
+        actualNanos: overdue!.cap,
+        proof: digest('synthetic final liability evidence, supervised'),
+      }) === true && audit(pool).openAttempts === 0,
+      'resolve after supervision stop',
+    );
+    await restate(pool, G + 1, false);
+    must(audit(pool).state === 'suspended', 'pool served after a supervision stop');
+    record(
+      'R',
+      'after a supervision stop for an overdue hold: resolve succeeds, but authorize-conservative stays refused for that pool id (documented)',
     );
     process.env.SIRIUS_INCLUDED_DB = main;
   }
