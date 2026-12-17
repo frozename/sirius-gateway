@@ -240,6 +240,29 @@ const openaiToken = z.string().regex(new RegExp('^' + token + '{1,64}$'));
 // confirmed by the client; the 64-character total ceiling stays an assumption.
 const openaiCallItemId = z.string().regex(new RegExp('^fc_' + token + '{1,61}$'));
 const openaiMessageItemId = z.string().regex(new RegExp('^msg_' + token + '{1,61}$'));
+// Reasoning item ids are rs_* in deployed-client traffic; the same 64-character
+// ceiling applies.
+const openaiReasoningItemId = z.string().regex(new RegExp('^rs_' + token + '{1,61}$'));
+// The OpenAI upstream returns a reasoning output item even when Pi's thinking
+// level is off, and Pi replays that item verbatim (store false, so it is
+// stateless) ahead of the assistant output it preceded. Only that replayed
+// shape is admitted: rs_ id, summary_text parts, optional reasoning_text parts
+// and optional encrypted_content; anything else in or around it is refused.
+// Decision: the gateway cannot inspect encrypted_content, so it can never
+// prove the item carries only approved context (a client could replay one
+// minted for another transcript). agenticBody therefore drops every reasoning
+// item before forwarding, and the upstream reasons afresh; store false keeps
+// that a valid request. The bound below only limits parsing work.
+const MAX_ENCRYPTED_REASONING = 131072;
+const reasoningPart = (type: 'summary_text' | 'reasoning_text') =>
+  z.strictObject({ type: z.literal(type), text: z.string().max(96000) });
+const reasoningItem = z.strictObject({
+  type: z.literal('reasoning'),
+  id: openaiReasoningItemId,
+  summary: z.array(reasoningPart('summary_text')).max(32),
+  content: z.array(reasoningPart('reasoning_text')).max(32).optional(),
+  encrypted_content: z.string().min(1).max(MAX_ENCRYPTED_REASONING).optional(),
+});
 // Pi replays arguments as JSON.stringify of the parsed tool input, so a
 // replayed call always carries a non-empty JSON object; an empty string,
 // a scalar or an array never appears in captured Pi traffic and is refused
@@ -457,6 +480,7 @@ const oItem = z.union([
     call_id: openaiToken,
     output: z.union([z.string().max(96000), z.array(toolText('input_text')).min(1).max(32)]),
   }),
+  reasoningItem,
 ]);
 const openaiAgentic = z
   .strictObject({
@@ -538,8 +562,12 @@ const openaiAgentic = z
         if (seen.has(item.call_id)) ctx.addIssue({ code: 'custom', message: 'duplicate call' });
         else seen.add(item.call_id);
       }
-      // One uniqueness set spans function_call and message item ids alike.
-      if (item.type === 'function_call' || item.type === 'message') {
+      // A replayed reasoning item always precedes the assistant output it
+      // belongs to, so it is never the final input item.
+      if (item.type === 'reasoning' && i === body.input.length - 1)
+        ctx.addIssue({ code: 'custom', message: 'trailing reasoning item' });
+      // One uniqueness set spans function_call, message and reasoning item ids.
+      if (item.type === 'function_call' || item.type === 'message' || item.type === 'reasoning') {
         const id = 'id' in item ? item.id : undefined;
         if (id !== undefined) {
           if (itemIds.has(id)) ctx.addIssue({ code: 'custom', message: 'duplicate item id' });
@@ -584,6 +612,23 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
   else wire.system[0].text = system;
+  // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
+  // upstream pairs replayed function_call and message item ids with the
+  // reasoning item that preceded them, so once any reasoning item is dropped
+  // the item ids go too; call_id alone pairs each call with its output. The
+  // messages route needs no counterpart: agentic bodies cannot enable
+  // thinking, so Pi has no thinking block to replay and any such block is
+  // refused by the block schema.
+  if ('input' in wire && wire.input.some((item) => 'type' in item && item.type === 'reasoning'))
+    wire.input = wire.input
+      .filter((item) => !('type' in item && item.type === 'reasoning'))
+      .map((item) => {
+        if (!('type' in item) || (item.type !== 'function_call' && item.type !== 'message'))
+          return item;
+        const copy = { ...item };
+        delete copy.id;
+        return copy;
+      });
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so the decoded argument values are scanned too. The
   // schema already guarantees these parse as objects. A credential can also
