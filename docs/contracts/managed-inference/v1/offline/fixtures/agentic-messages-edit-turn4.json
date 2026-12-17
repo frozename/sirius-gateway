@@ -62,6 +62,11 @@
       "role": "assistant",
       "content": [
         {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU="
+        },
+        {
           "type": "tool_use",
           "id": "toolu_cccccccccccccccccccccccc",
           "name": "edit",
@@ -74,6 +79,20 @@
               }
             ]
           }
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_dddddddddddddddddddddddd",
+          "name": "edit",
+          "input": {
+            "path": "production.md",
+            "edits": [
+              {
+                "oldText": "fixture line one",
+                "newText": "fixture line one\nfixture prelude"
+              }
+            ]
+          }
         }
       ]
     },
@@ -83,6 +102,12 @@
         {
           "type": "tool_result",
           "tool_use_id": "toolu_cccccccccccccccccccccccc",
+          "content": "Successfully replaced 1 block(s) in production.md.",
+          "is_error": false
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_dddddddddddddddddddddddd",
           "content": "Successfully replaced 1 block(s) in production.md.",
           "is_error": false,
           "cache_control": {

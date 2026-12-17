@@ -1003,7 +1003,7 @@ test('a delta cannot replace input or cache usage with smaller counters', async 
   }
 });
 
-test('agentic seats complete a Pi read, read, edit loop that replays a reasoning item', async () => {
+test('agentic seats complete Pi edit loops that replay reasoning or thinking', async () => {
   const app = await createE2eApp();
   const dir = mkdtempSync(tmpdir() + '/sirius-');
   const old = { ...process.env };
@@ -1147,6 +1147,19 @@ test('agentic seats complete a Pi read, read, edit loop that replays a reasoning
       }
     }
     expect(forwarded).toHaveLength(8);
+    // The messages turn that replayed thinking reached the upstream with both
+    // edit calls and results intact, the opaque signature dropped, and thinking
+    // explicitly disabled so the upstream does not require the replay.
+    const messagesReplay = JSON.parse(forwarded[m.length - 1]!);
+    expect(messagesReplay.thinking).toEqual({ type: 'disabled' });
+    expect(forwarded[m.length - 1]).not.toContain('ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=');
+    for (const msg of messagesReplay.messages)
+      for (const b of msg.content)
+        expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+    expect(messagesReplay.messages[5].content.map((b: { type?: string }) => b.type)).toEqual([
+      'tool_use',
+      'tool_use',
+    ]);
     // The responses turn that replayed reasoning reached the upstream with
     // its calls and outputs intact and the opaque reasoning dropped.
     const last = JSON.parse(forwarded.at(-1)!);

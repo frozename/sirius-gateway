@@ -288,7 +288,9 @@ async function restate(pool: string, generation: number, expectAuthorized = true
 }
 
 // series '' is the captured three-turn read loop; 'edit-' is Pi's four-turn
-// read, read, edit loop whose last turn replays an upstream reasoning item.
+// read, read, edit loop. Its last responses turn replays an upstream reasoning
+// item, and its last messages turn replays an empty upstream thinking block
+// ahead of two edit calls.
 const fixture = async (route: Route, n: number, series = '') => {
   const body = await Bun.file(offline + `/fixtures/agentic-${route}-${series}turn${n}.json`).json();
   body.model = route === 'messages' ? ALIAS.anthropic : ALIAS.openai;

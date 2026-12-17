@@ -144,6 +144,7 @@ const fixtures = resolve(
 // Captured fixtures are loose JSON; these structural views keep the tests
 // strict (the repo admits no `any`) while still allowing deliberate tampering.
 interface FixtureItem {
+  [key: string]: unknown;
   type?: string;
   role?: string;
   text?: string;
@@ -161,6 +162,7 @@ interface FixtureItem {
   output?: unknown;
   thinking?: string;
   signature?: string;
+  data?: string;
 }
 interface FixtureMessage {
   role: string;
@@ -336,7 +338,7 @@ for (const route of ['responses', 'messages'] as const) {
         expect(() => run({ ...t1, metadata: { user_id: 'x' } })).toThrow();
         expect(() => run({ ...t1, cache_control: { type: 'ephemeral' } })).toThrow();
         const thinking = structuredClone(t2);
-        thinking.messages[1]!.content.unshift({
+        thinking.messages[0]!.content.unshift({
           type: 'thinking',
           thinking: 'x',
           signature: 'y',
@@ -1090,8 +1092,10 @@ test('prepare re-measures the wire cap after upstream model substitution', async
 // their onPayload hook). The OpenAI upstream returns a reasoning output item
 // even with Pi's thinking level off, and Pi replays it verbatim on the next
 // turn, so the fourth turn carries {type:'reasoning', id:'rs_…', summary:[],
-// content:[], encrypted_content:'gAAAA…'} ahead of the edit call. That item
-// fell outside the input union and the turn was refused with 422.
+// content:[], encrypted_content:'gAAAA…'} ahead of the edit call. The
+// Anthropic upstream can likewise emit an empty thinking block with an opaque
+// signature, and Pi replays it ahead of the two edit calls on turn four. Both
+// replayed forms fell outside their input unions and were refused with 422.
 const editTurn = (route: string, n: number) =>
   Bun.file(resolve(fixtures, `agentic-${route}-edit-turn${n}.json`)).json() as Promise<Fixture>;
 type Reasoning = {
@@ -1103,8 +1107,12 @@ type Reasoning = {
   [key: string]: unknown;
 };
 const inputOf = (wire: object) => (wire as { input: Record<string, unknown>[] }).input;
+const messagesOf = (wire: object) =>
+  (wire as { messages: { role: string; content: Record<string, unknown>[] }[] }).messages;
 const reasoningOf = (body: Fixture) =>
   body.input.find((i) => i.type === 'reasoning') as unknown as Reasoning;
+const fakeThinkingSignature = 'ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=';
+const fakeRedactedData = 'ZmFrZS1yZWRhY3RlZC1kYXRh';
 
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' agentic seat accepts a Pi read, read, edit loop on every turn', async () => {
@@ -1118,6 +1126,131 @@ for (const route of ['responses', 'messages'] as const) {
     }
   });
 }
+
+test('messages agentic drops replayed thinking before forwarding and keeps the loop paired', async () => {
+  const t4 = await editTurn('messages', 4);
+  const replayed = t4.messages[5]!;
+  expect(replayed.content.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
+  expect(replayed.content[0]).toMatchObject({
+    type: 'thinking',
+    thinking: '',
+    signature: fakeThinkingSignature,
+  });
+  const { wire } = agenticBody('messages', t4, ['approved-project']);
+  // The opaque signature is not inspected or forwarded, and the upstream is
+  // explicitly kept out of thinking mode so it does not need the replay.
+  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
+  expect(JSON.stringify(wire)).not.toContain(fakeThinkingSignature);
+  const messages = messagesOf(wire);
+  expect(messages.map((m) => m.role)).toEqual([
+    'user',
+    'assistant',
+    'user',
+    'assistant',
+    'user',
+    'assistant',
+    'user',
+  ]);
+  for (const msg of messages)
+    for (const b of msg.content)
+      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+  // Both edit calls survive in order, still paired to their results by id.
+  const calls = messages[5]!.content;
+  expect(calls.map((b) => b.type)).toEqual(['tool_use', 'tool_use']);
+  const results = messages[6]!.content;
+  expect(results.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
+  expect(results.map((b) => b.tool_use_id)).toEqual(calls.map((b) => b.id));
+});
+
+test('messages agentic drops replayed redacted thinking before forwarding', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  body.messages[5]!.content[0] = { type: 'redacted_thinking', data: fakeRedactedData };
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
+  expect(JSON.stringify(wire)).not.toContain(fakeRedactedData);
+  for (const msg of messagesOf(wire))
+    for (const b of msg.content)
+      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+});
+
+test('messages agentic thinking blocks fail closed outside the shape Pi replays', async () => {
+  const t4 = await editTurn('messages', 4);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  expect(() => run(t4)).not.toThrow();
+  const thinkingOf = (body: Fixture) => body.messages[5]!.content[0]!;
+  const variants: ((b: FixtureItem) => void)[] = [
+    (b) => (b.extra = 'x'),
+    (b) => delete b.signature,
+    (b) => (b.signature = 42 as unknown as string),
+    (b) => (b.signature = 'x'.repeat(131073)),
+    (b) => (b.thinking = 'x'.repeat(96001)),
+  ];
+  for (const mutate of variants) {
+    const body = structuredClone(t4);
+    mutate(thinkingOf(body));
+    let error: unknown;
+    try {
+      run(body);
+    } catch (e) {
+      error = e;
+    }
+    // A shape refusal (422), not a policy refusal (403).
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
+  }
+  // Pi's empty-thinking replay may carry an empty signature too.
+  const emptySignature = structuredClone(t4);
+  thinkingOf(emptySignature).signature = '';
+  expect(() => run(emptySignature)).not.toThrow();
+  // Neither thinking form is admissible in a user message or inside a tool_result.
+  for (const block of [
+    { type: 'thinking', thinking: '', signature: fakeThinkingSignature },
+    { type: 'redacted_thinking', data: fakeRedactedData },
+  ]) {
+    const user = structuredClone(t4);
+    user.messages[0]!.content.unshift(block);
+    expect(() => run(user)).toThrow();
+    const result = structuredClone(t4);
+    result.messages.at(-1)!.content[0]!.content = [block];
+    expect(() => run(result)).toThrow();
+  }
+  // Unknown replayed content remains fail-closed even next to an otherwise
+  // valid tool-call turn.
+  const unknown = structuredClone(t4);
+  unknown.messages[5]!.content.unshift({ type: 'server_tool_use', id: 'srv_1' });
+  expect(() => run(unknown)).toThrow();
+});
+
+test('messages agentic refuses a thinking-only assistant message after the drop', async () => {
+  const body = structuredClone(await editTurn('messages', 1));
+  body.messages.push(
+    {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: '', signature: fakeThinkingSignature }],
+    },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  );
+  let error: unknown;
+  try {
+    agenticBody('messages', body, ['approved-project']);
+  } catch (e) {
+    error = e;
+  }
+  // Empty assistant content cannot go upstream, and removing the message
+  // would break strict user/assistant alternation. This is a shape refusal
+  // (422), never a confidentiality refusal (403).
+  expect(error).toBeDefined();
+  expect(error).not.toBeInstanceOf(UnapprovedContext);
+});
+
+test('messages agentic keeps its confidentiality refusals across the thinking edit loop', async () => {
+  const t4 = await editTurn('messages', 4);
+  const secret = structuredClone(t4);
+  secret.messages.at(-1)!.content[0]!.content =
+    'Successfully replaced\n' + 'Bearer ' + 'x'.repeat(24);
+  expect(() => agenticBody('messages', secret, ['approved-project'])).toThrow(UnapprovedContext);
+  expect(() => agenticBody('messages', t4, ['other-project'])).toThrow(UnapprovedContext);
+});
 
 test('responses agentic drops replayed reasoning before forwarding and keeps the loop paired', async () => {
   const t4 = await editTurn('responses', 4);
