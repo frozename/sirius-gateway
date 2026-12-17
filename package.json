@@ -15,7 +15,9 @@
     "typecheck": "bunx tsc --noEmit && bunx tsc -p tsconfig.offline.json",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
     "format": "bunx prettier --write \"**/*.{ts,json,md}\"",
-    "rehearse:agentic-kit": "bun --no-env-file docs/contracts/managed-inference/v1/offline/agentic-kit/rehearse.ts"
+    "rehearse:agentic-kit": "bun --no-env-file docs/contracts/managed-inference/v1/offline/agentic-kit/rehearse.ts",
+    "policy:check": "bun apps/sirius-api/src/included/policy-check.ts",
+    "rehearse:tier-raise": "bun docs/contracts/managed-inference/v1/offline/tier-raise/rehearse.ts"
   },
   "devDependencies": {
     "@nestjs/common": "^11.1.0",

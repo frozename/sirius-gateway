@@ -244,6 +244,21 @@ The ledger connection is read-only. Snapshot state/costs.json is replaced atomic
 
 Each successfully collected report row also carries an advisory `grant_vs_prepaid` verdict: `ok`, `drift` or `unknown`. It is computed only from the grant-observation comparison, never from the billing cost data: for a pool whose statement carries `excludedPrepaidNanos`, the latest observation of that pool's own files in the observations directory beside the ledger is compared with the statement value. Only exact names written for that pool count, because pool ids may contain dashes, and an observation must be fresh (observed within one report interval by default, overridable through the environment) and bound to the current statement's org, lot and revision. Equal and accepted is `ok`; a fresh mismatched reading is `drift` and adds a snapshot-level `alerts` entry, which exits the job 2 like a supervision alert within one report interval. A reading refused at capture or consume time because its prepaid balance differs is kept as a `.refused`/`.rejected` record and also drifts. A pool without `excludedPrepaidNanos`, without a fresh bound observation of its own, with a missing billing credential or with a billing API error reports `unknown` and never `ok`; a missing verdict field on a failed row is read as `unknown` too. The field is additive and read-only, with no flag, and changes no admission, reservation or settlement behaviour. Release gates treat `unknown` as blocking unless a named owner waiver records the prepaid exposure. A `drift` alert is an inspection trigger only: verify against the provider, never infer grant or paid attribution from it, and never block admission on it.
 
+## Tiers and the tier raise
+
+A project-source client's tier is its single alias. The aliases come from the inventory (`disabled.yaml` ships them); the upstream model behind each alias and its price come from the inventory and `libs/sirius-policy/src/credits/pricing.ts`. Each call reserves the worst-case hold for the client's `maxOutput` before transport. Holds below are at the `-global-standard-20261212` tariff with `maxOutput` 4096, in nano-USD.
+
+| Tier | OpenAI alias | Hold | Anthropic alias | Hold |
+|---|---|---|---|---|
+| fast | `openai-fast` | 265,572,000 | `anthropic-fast` | 635,240,000 |
+| standard | `openai-standard` | 2,655,720,000 | none | |
+| review | `openai-review` | 5,311,440,000 | `anthropic-review` | 2,540,960,000 |
+| frontier | none | | `anthropic-frontier` | 5,081,920,000 |
+
+**Starting tier for the raise.** The raise starts at the review tier with `maxOutput` 4096. Nothing goes higher, neither a higher tier nor a larger `maxOutput`, until one supervised call at that tier settles cleanly: the settlement is recorded and `audit` shows zero open attempts and no held reservation. A higher tier or a larger `maxOutput` raises the per-call hold, and a provider error after reservation keeps the full hold.
+
+Any policy edit changes `manifestHash`, which invalidates the grant binding, so a raise is a generation bump with re-enrolment, applied by the owner at a terminal as a kit. Check every candidate first with `bun run policy:check <candidate-policy-file> --tiers <tier-inventory-file>`: it runs the gateway loader, prints the would-be `manifestHash` and exits non-zero naming the offending path on an unknown key, a model outside the tariff or a tier missing from the inventory. Rehearse the promote and both rollbacks with `bun run rehearse:tier-raise`, on a fresh ledger or with `--ledger <admin-backup-archive>`; it never writes to the supplied archive or the live ledger. The full procedure is in [`docs/tier-raise.md`](../../../tier-raise.md). Kits themselves (policy with token hashes, manifest, balances) never enter this repository.
+
 ## Scoped prompt reuse
 
 When a project-source client supplies a validated scoped context v1 handoff, the two qualified fast profiles can reuse earlier inspection records. Responses uses explicit short-lived breakpoints and Messages uses ephemeral blocks. Turn controls and new source on a final or fully read review turn have no write marker. The gateway still reserves the full miss and write bound. Use the observed token classes for settlement. Account for reasoning within output once. Longer retention, warming traffic and changes to funding eligibility are outside this feature.
