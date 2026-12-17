@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "incremental": false,
+    "declaration": false,
+    "declarationMap": false,
+    "allowImportingTsExtensions": true,
+    "rootDirs": [
+      "docs/contracts/managed-inference/v1/offline",
+      "docs/contracts/managed-inference/v1/offline/mini"
+    ]
+  },
+  "include": [
+    "docs/contracts/managed-inference/v1/offline/agentic-kit/**/*.ts",
+    "docs/contracts/managed-inference/v1/offline/mini/**/*.ts",
+    "docs/contracts/managed-inference/v1/offline/joined.ts"
+  ]
+}

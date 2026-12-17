@@ -12,7 +12,7 @@
     "start": "bun apps/sirius-api/src/main.ts",
     "build": "top=$(git rev-parse --show-toplevel 2>/dev/null); if [ -n \"$top\" ] && [ \"$top\" = \"$(pwd)\" ]; then commit=$(git rev-parse HEAD 2>/dev/null || echo unknown); if [ \"$commit\" != unknown ] && [ -n \"$(git status --porcelain)\" ]; then commit=\"$commit-dirty\"; fi; else commit=unknown; fi; bun build apps/sirius-api/src/main.ts --outdir dist --target bun --packages external --define \"SIRIUS_BUILD_COMMIT='$commit'\"",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "bunx tsc --noEmit && bunx tsc -p tsconfig.offline.json",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
     "format": "bunx prettier --write \"**/*.{ts,json,md}\"",
     "rehearse:agentic-kit": "bun --no-env-file docs/contracts/managed-inference/v1/offline/agentic-kit/rehearse.ts"

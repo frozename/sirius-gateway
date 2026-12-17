@@ -1,9 +1,10 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { agenticRoundTrip } from './agentic';
-const hash = (v) => createHash('sha256').update(v).digest('hex');
+const hash = (v: string) => createHash('sha256').update(v).digest('hex');
 const pkg = import.meta.dir;
-const [gateway, pi] = process.argv.slice(2);
+const [gateway, pi] = process.argv.slice(2) as [string, string];
+if (!gateway || !pi) throw Error('usage: rehearse.ts <gateway> <pi-fleet>');
 const deployed = await Bun.file(gateway).text();
 if (hash(deployed) !== 'e1e5fa7ae4d12c28cdf1a27ebbe33021bdb06a592331a55f609e00ab48adbdb3')
   throw Error('unexpected gateway revision');
@@ -27,7 +28,7 @@ const env = {
 };
 const token = crypto.randomUUID(),
   internal = crypto.randomUUID();
-async function spawn(args, extra = {}, stdin = null) {
+async function spawn(args: string[], extra: Record<string, string> = {}, stdin: unknown = null) {
   const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', ...args], {
     env: { ...env, ...extra },
     cwd: dir,
@@ -39,11 +40,11 @@ async function spawn(args, extra = {}, stdin = null) {
   if ((await child.exited) !== 0) throw Error('failed ' + args[0] + ' ' + args[1]);
   return output.trim();
 }
-const driver = (kind, port = '') =>
+const driver = (kind: string, port = '') =>
   spawn(['--preload', pkg + '/loopback.ts', pkg + '/driver.ts', pkg, pi, kind, port], {
     TRIAL: token,
   });
-const approvals = [];
+const approvals: { resource: string; digest: unknown }[] = [];
 for (const kind of ['claude', 'openai']) {
   if ((await driver(kind)) !== 'APPROVED') throw Error('capture');
   const body = await Bun.file(dir + (kind === 'claude' ? '/a.json' : '/o.json')).json();
@@ -90,7 +91,7 @@ await Bun.write(
     ],
   }),
 );
-const admin = async (cmd, pool = [], input = null) =>
+const admin = async (cmd: string, pool: string[] = [], input: unknown = null): Promise<any> =>
   JSON.parse(await spawn([pkg + '/admin.js', cmd, ...pool], db, input));
 await admin('init');
 const manifestHash = await admin('manifest');
@@ -132,8 +133,8 @@ await Bun.write(
   }),
 );
 await Bun.write(dir + '/bindings', '[]');
-const workers = [];
-const start = (args, cfg) => {
+const workers: Bun.Subprocess[] = [];
+const start = (args: string[], cfg: Record<string, string>) => {
   const p = Bun.spawn([process.execPath, '--no-install', '--no-env-file', ...args], {
     cwd: dir,
     env: { ...env, ...cfg },
@@ -143,11 +144,11 @@ const start = (args, cfg) => {
   workers.push(p);
   return p;
 };
-const stop = async (p) => {
+const stop = async (p: Bun.Subprocess) => {
   if (p.exitCode === null) p.kill();
   await p.exited;
 };
-async function ready(url) {
+async function ready(url: string) {
   for (let i = 0; i < 80; i++) {
     const r = await fetch(url + '/health', { signal: AbortSignal.timeout(500) }).catch(() => null);
     if (r?.ok) return;
@@ -158,7 +159,7 @@ async function ready(url) {
 const cap = () =>
   fetch(base + '/included/v1/capacity', { headers: { authorization: 'Bearer ' + token } });
 try {
-  await ports[0].stop(true);
+  await ports[0]!.stop(true);
   const sirius = start(['--preload', pkg + '/fiction.ts', pkg + '/sirius.js'], {
     ...db,
     SIRIUS_HOST: '127.0.0.1',
@@ -167,7 +168,7 @@ try {
     SIRIUS_INCLUDED_ENABLE: '1',
   });
   await ready('http://127.0.0.1:' + s);
-  await ports[1].stop(true);
+  await ports[1]!.stop(true);
   const gc = {
     FLEET_PROFILE_CONFIG: dir + '/no-config',
     FLEET_PROFILE_BINDINGS: dir + '/bindings',
@@ -176,13 +177,16 @@ try {
   };
   const agent = start(['--preload', pkg + '/loopback.ts', pkg + '/candidate.js'], gc);
   await ready(base);
-  if ((await (await cap()).json()).resources.filter((r) => r.freeSlots === 1).length !== 2)
+  if (
+    ((await (await cap()).json()) as any).resources.filter((r: any) => r.freeSlots === 1).length !==
+    2
+  )
     throw Error('capacity');
   for (const kind of ['claude', 'openai']) {
     const result = await driver(kind, String(l));
     if (result !== 'APPROVED') throw Error('native trial');
     const entries = await admin('history', [kind === 'claude' ? 'review-b' : 'review-a']);
-    const settlements = entries.filter((e) => e.action === 'settled');
+    const settlements = entries.filter((e: any) => e.action === 'settled');
     if (settlements.length !== 1 || settlements[0].detail.actual !== '2500')
       throw Error('settlement');
     await admin('reconcile', [kind === 'claude' ? 'review-b' : 'review-a'], {
@@ -197,7 +201,8 @@ try {
     });
     console.log(kind, 'verified and reconciled 1 synthetic charge');
   }
-  if ((await (await cap()).json()).resources.some((r) => r.freeSlots)) throw Error('spent');
+  if (((await (await cap()).json()) as any).resources.some((r: any) => r.freeSlots))
+    throw Error('spent');
   const archive = dir + '/checkpoint';
   const receipt = await admin('backup', [archive]);
   for (const pool of ['review-a', 'review-b']) {
