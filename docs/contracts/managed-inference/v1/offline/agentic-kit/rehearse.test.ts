@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -26,6 +27,8 @@ const sha = (p: string) => createHash('sha256').update(readFileSync(p)).digest('
 
 describe('agentic kit rehearsal', () => {
   const copy = join(dir, 'copy.db');
+  const live = join(dir, 'live.db');
+  writeFileSync(live, 'stand-in for the live ledger');
 
   test('passes every criterion on a synthetic backup copy', async () => {
     const r = await run(['--synthetic', '--ledger', copy]);
@@ -38,7 +41,7 @@ describe('agentic kit rehearsal', () => {
 
   test('rehearses an existing backup copy without modifying it', async () => {
     const before = sha(copy);
-    const r = await run(['--ledger', copy, '--live', join(dir, 'live.db')]);
+    const r = await run(['--ledger', copy, '--live', live]);
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/^RESULT PASS$/m);
     expect(sha(copy)).toBe(before);
@@ -50,6 +53,61 @@ describe('agentic kit rehearsal', () => {
     expect(r.err).toMatch(/refusing the configured live ledger/);
   });
 
+  test('refuses the live ledger named through an unexpanded ~, and a live path that does not exist', async () => {
+    // HOME is dir, so ~/copy.db names the copy itself.
+    const same = await run(['--ledger', copy, '--live', '~/copy.db']);
+    expect(same.code).not.toBe(0);
+    expect(same.err).toMatch(/refusing the configured live ledger/);
+    const typo = await run(['--ledger', copy, '--live', join(dir, 'typo', 'live.db')]);
+    expect(typo.code).not.toBe(0);
+    expect(typo.err).toMatch(/does not exist/);
+    const env = await run(['--ledger', copy], { SIRIUS_INCLUDED_DB: join(dir, 'absent.db') });
+    expect(env.code).not.toBe(0);
+    expect(env.err).toMatch(/does not exist/);
+  });
+
+  test('ignores retired pool ids on an existing copy, and fails closed on a second serviceable pool', async () => {
+    const extra = (name: string, history: [string, string] | null) => {
+      const path = join(dir, name);
+      copyFileSync(copy, path);
+      const db = new Database(path, { readwrite: true });
+      try {
+        const st = JSON.parse(
+          db
+            .query<{ statement: string }, []>("SELECT statement FROM pools WHERE pool='review-a'")
+            .get()!.statement,
+        );
+        db.run('INSERT INTO pools(pool,statement,stopped) VALUES (?,?,1)', [
+          'retired-a',
+          JSON.stringify({ ...st, poolId: 'retired-a', lot: 'retired' }),
+        ]);
+        if (history)
+          db.run('INSERT INTO history(pool,action,at,detail) VALUES (?,?,?,?)', [
+            'retired-a',
+            history[0],
+            Date.now(),
+            history[1],
+          ]);
+      } finally {
+        db.close();
+      }
+      return path;
+    };
+    const retired = extra('retired.db', [
+      'stop',
+      JSON.stringify('unconfirmed after transport deadline'),
+    ]);
+    const ok = await run(['--ledger', retired, '--live', live]);
+    expect(ok.err).not.toContain('FAIL');
+    expect(ok.code).toBe(0);
+    expect(ok.out).toMatch(/ignored 1 retired pool id/);
+    expect(ok.out).toMatch(/^RESULT PASS$/m);
+    const ambiguous = extra('ambiguous.db', null);
+    const bad = await run(['--ledger', ambiguous, '--live', live]);
+    expect(bad.code).not.toBe(0);
+    expect(bad.out + bad.err).toMatch(/exactly one serviceable openai pool \(found 2/);
+  }, 120000);
+
   test('refuses when the live path is unknown', async () => {
     const r = await run(['--ledger', copy]);
     expect(r.code).not.toBe(0);
@@ -57,7 +115,7 @@ describe('agentic kit rehearsal', () => {
   });
 
   test('refuses to run with provider credentials in the environment', async () => {
-    const r = await run(['--ledger', copy, '--live', join(dir, 'live.db')], {
+    const r = await run(['--ledger', copy, '--live', live], {
       SIRIUS_INCLUDED_O: 'inherited',
     });
     expect(r.code).not.toBe(0);
@@ -67,7 +125,7 @@ describe('agentic kit rehearsal', () => {
   test('refuses a file that is not a ledger', async () => {
     const junk = join(dir, 'junk.db');
     writeFileSync(junk, 'not sqlite');
-    const r = await run(['--ledger', junk, '--live', join(dir, 'live.db')]);
+    const r = await run(['--ledger', junk, '--live', live]);
     expect(r.code).not.toBe(0);
   });
 });

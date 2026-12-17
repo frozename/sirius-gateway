@@ -2,7 +2,15 @@ import { describe, expect, test } from 'bun:test';
 import { linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EXPOSURE, checkTemplate, parseArgs, refuseLive, renderClients } from './kit';
+import {
+  EXPOSURE,
+  checkTemplate,
+  normalizePath,
+  parseArgs,
+  refuseLive,
+  renderClients,
+  selectPools,
+} from './kit';
 
 const templatePath = import.meta.dir + '/policy.template.json';
 const load = async () => (await Bun.file(templatePath).json()) as any;
@@ -101,6 +109,39 @@ describe('agentic kit template', () => {
   });
 });
 
+describe('pool selection on a ledger copy', () => {
+  const rows = [
+    { pool: 'review-a', kind: 'openai' },
+    { pool: 'review-b', kind: 'anthropic' },
+  ];
+  test('picks the single pool per kind', () => {
+    expect(selectPools(rows, new Set())).toEqual({
+      ok: true,
+      pools: { openai: 'review-a', anthropic: 'review-b' },
+      retired: [],
+    });
+  });
+  test('ignores retired pool ids', () => {
+    const r = selectPools(
+      [{ pool: 'old-a', kind: 'openai' }, ...rows, { pool: 'old-b', kind: 'anthropic' }],
+      new Set(['old-a', 'old-b']),
+    );
+    expect(r).toEqual({
+      ok: true,
+      pools: { openai: 'review-a', anthropic: 'review-b' },
+      retired: ['old-a', 'old-b'],
+    });
+  });
+  test('fails closed on what matters', () => {
+    const two = selectPools([...rows, { pool: 'other-a', kind: 'openai' }], new Set());
+    expect(two.ok).toBe(false);
+    if (!two.ok) expect(two.reason).toMatch(/exactly one serviceable openai pool \(found 2/);
+    const none = selectPools(rows, new Set(['review-b']));
+    expect(none.ok).toBe(false);
+    if (!none.ok) expect(none.reason).toMatch(/anthropic pool \(found 0/);
+  });
+});
+
 describe('live ledger refusal', () => {
   const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'kit-'));
   const live = join(dir, 'live.db');
@@ -110,7 +151,38 @@ describe('live ledger refusal', () => {
 
   test('accepts a distinct quiescent copy', () => {
     expect(refuseLive(copy, live)).toBeUndefined();
-    expect(refuseLive(copy, join(dir, 'absent.db'))).toBeUndefined();
+    expect(refuseLive(copy, join(dir, 'absent.db'), { allowAbsent: true })).toBeUndefined();
+  });
+  test('refuses a configured live path that does not exist', () => {
+    expect(refuseLive(copy, join(dir, 'absent.db'))).toMatch(/does not exist/);
+    expect(refuseLive(copy, join(dir, 'typo', 'live.db'))).toMatch(/does not exist/);
+  });
+  test('compares normalized paths, so an absent live path is still refused', () => {
+    // An unexpanded ~ that names the copy.
+    const home = process.env.HOME;
+    process.env.HOME = dir;
+    try {
+      expect(refuseLive(live, '~/live.db')).toMatch(/refusing the configured live ledger/);
+      expect(refuseLive(join(dir, 'new.db'), '~/new.db', { allowAbsent: true })).toMatch(
+        /refusing the configured live ledger/,
+      );
+    } finally {
+      process.env.HOME = home;
+    }
+    // The same absent file reached through a linked directory or a dot-dot path.
+    const linked = join(dir, 'linked');
+    symlinkSync(dir, linked);
+    expect(
+      refuseLive(join(linked, 'ghost.db'), join(dir, 'ghost.db'), { allowAbsent: true }),
+    ).toMatch(/refusing the configured live ledger/);
+    expect(
+      refuseLive(join(dir, 'ghost.db'), join(dir, 'x', '..', 'ghost.db'), { allowAbsent: true }),
+    ).toMatch(/refusing the configured live ledger/);
+    expect(normalizePath(join(linked, 'a', 'b.db'))).toBe(normalizePath(join(dir, 'a', 'b.db')));
+  });
+  test('refuses a relative live path', () => {
+    expect(refuseLive(copy, 'live.db')).toMatch(/must be absolute/);
+    expect(refuseLive(copy, 'live.db', { allowAbsent: true })).toMatch(/must be absolute/);
   });
   test('refuses the configured live path', () => {
     expect(refuseLive(live, live)).toMatch(/live/);

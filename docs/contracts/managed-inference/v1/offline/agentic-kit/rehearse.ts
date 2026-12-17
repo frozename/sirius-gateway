@@ -30,7 +30,7 @@ import { admin } from '../../../../../../apps/sirius-api/src/included/admin.ts';
 import { digest, loadIncluded } from '../../../../../../apps/sirius-api/src/included/config.ts';
 import { bound } from '../../../../../../libs/sirius-policy/src/credits/pricing.ts';
 import { fake } from '../events';
-import { EXPOSURE, checkTemplate, parseArgs, refuseLive, renderClients } from './kit';
+import { EXPOSURE, checkTemplate, parseArgs, refuseLive, renderClients, selectPools } from './kit';
 
 const offline = import.meta.dir + '/..';
 function die(message: string): never {
@@ -51,8 +51,10 @@ if (args.ledger !== copy) die('ledger copy path must be absolute');
 const configuredLive = [args.live, process.env.SIRIUS_INCLUDED_DB].filter((v): v is string => !!v);
 if (args.synthetic) {
   if (existsSync(copy)) die('--synthetic writes a new copy; the path already exists');
-  for (const live of configuredLive)
-    if (resolve(live) === copy) die('refusing the configured live ledger');
+  for (const live of configuredLive) {
+    const reason = refuseLive(copy, live, { allowAbsent: true });
+    if (reason) die(reason);
+  }
 } else {
   if (!configuredLive.length) die(refuseLive(copy, undefined)!);
   for (const live of configuredLive) {
@@ -410,7 +412,8 @@ try {
     const live = await synthesize();
     const reason = refuseLive(copy, live);
     must(!reason, 'synthetic copy: ' + reason);
-    for (const l of configuredLive) must(!refuseLive(copy, l), 'synthetic copy refused');
+    for (const l of configuredLive)
+      must(!refuseLive(copy, l, { allowAbsent: true }), 'synthetic copy refused');
   }
   // A private working copy; the supplied copy is only ever read.
   const ledger = join(work, 'ledger.db');
@@ -435,13 +438,21 @@ try {
         .query<{ pool: string; statement: string }, []>('SELECT pool,statement FROM pools')
         .all()
         .map((r) => ({ pool: r.pool, ...JSON.parse(r.statement) }));
-      const byKind = (k: string) => rows.filter((r) => r.kind === k);
-      must(
-        byKind('openai').length === 1 && byKind('anthropic').length === 1 && rows.length === 2,
-        'the copy must hold exactly one openai and one anthropic pool',
+      const retired = new Set(
+        db
+          .query<{ pool: string }, [string]>(
+            "SELECT DISTINCT pool FROM history WHERE (action='stop' AND detail!=?) OR action='variance'",
+          )
+          .all(JSON.stringify('operator'))
+          .map((r) => r.pool),
       );
-      pools = { openai: byKind('openai')[0].pool, anthropic: byKind('anthropic')[0].pool };
-      baseGeneration = Math.max(...rows.map((r) => r.generation));
+      const picked = selectPools(rows, retired);
+      if (!picked.ok) throw Error(picked.reason);
+      pools = picked.pools;
+      if (picked.retired.length)
+        record('1', `ignored ${picked.retired.length} retired pool id(s) on the copy`);
+      const chosen = rows.filter((r) => r.pool === pools.openai || r.pool === pools.anthropic);
+      baseGeneration = Math.max(...chosen.map((r) => r.generation));
     } finally {
       db.close();
     }
