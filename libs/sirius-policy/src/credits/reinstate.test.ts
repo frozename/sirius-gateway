@@ -374,3 +374,40 @@ test(
     expect(authorize(l, 2)).toBe(false);
   }),
 );
+
+test(
+  'refuses a statement imported before the hold was resolved',
+  fixture(async ({ l, restate, timerStop, actions }) => {
+    const id = timerStop();
+    await tick();
+    // Import is allowed with the hold still open, but that observation cannot
+    // reflect the final liability the later resolution settles.
+    expect(restate()).toBe(true);
+    expect(l.resolveHeld(pool, id, 7n, hex('8'))).toBe(true);
+    expect(refusal(l.reinstate(pool, evidence))).toMatch(
+      /history changed after statement #\d+; resolve every hold, then import a fresh statement/,
+    );
+    expect(actions()).not.toContain('reinstate');
+    expect(authorize(l, 2)).toBe(false);
+    // Importing again after the resolution makes the statement the newest event.
+    await tick();
+    expect(restate()).toBe(true);
+    expect(l.reinstate(pool, evidence)).toMatchObject({ reinstated: true, revision: 3 });
+    expect(authorize(l, 3)).toBe(true);
+  }),
+);
+
+test(
+  'refuses a second reinstate for stops already covered',
+  fixture(async ({ l, restate, timerStop, actions }) => {
+    l.resolveHeld(pool, timerStop(), 7n, hex('8'));
+    await tick();
+    restate();
+    expect(l.reinstate(pool, evidence)).toMatchObject({ reinstated: true });
+    expect(refusal(l.reinstate(pool, { ...evidence, proof: hex('4') }))).toMatch(
+      /already reinstated; run authorize-conservative/,
+    );
+    expect(actions().filter((a) => a === 'reinstate')).toHaveLength(1);
+    expect(authorize(l, 2)).toBe(true);
+  }),
+);

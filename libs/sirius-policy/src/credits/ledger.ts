@@ -987,6 +987,16 @@ export class Ledger {
           return refuse(
             'no supervision stop since the last authorization; authorize-conservative applies directly',
           );
+        // A second reinstate before authorization would only add audit noise.
+        const pending = this.db
+          .query<{ n: number }, [string, string, number]>(
+            `SELECT count(*) AS n FROM history h WHERE h.pool=? AND h.action='stop' AND h.detail=? AND h.seq>? AND NOT ${reinstatedStop('h')}`,
+          )
+          .get(pool, timer, lastAuth)!.n;
+        if (!pending)
+          return refuse(
+            'every supervision stop since the last authorization is already reinstated; run authorize-conservative',
+          );
         const open = this.db
           .query<{ n: number }, [string]>(
             'SELECT count(*) AS n FROM attempts WHERE pool=? AND paid IS NULL',
@@ -1026,6 +1036,18 @@ export class Ledger {
           .get(pool, latestStop.seq);
         if (!statement || !before || statement.seq < latestStop.seq)
           return refuse(`no statement imported after stop #${latestStop.seq}`);
+        // As authorize-conservative requires, the fresh statement must be the
+        // newest event: observed after every resolution and settlement, so its
+        // remaining+spent check sees the final liability of the resolved holds.
+        const newest = this.db
+          .query<{ seq: number }, [string]>(
+            'SELECT seq FROM history WHERE pool=? ORDER BY seq DESC LIMIT 1',
+          )
+          .get(pool)!.seq;
+        if (statement.seq !== newest)
+          return refuse(
+            `history changed after statement #${statement.seq}; resolve every hold, then import a fresh statement`,
+          );
         const g = cur.grant;
         const prior = grantSchema.parse(JSON.parse(before.detail));
         if (
