@@ -5,6 +5,23 @@ export const identifier = z.string().regex(/^[A-Za-z0-9._-]{1,100}$/);
 export const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const nanos = z.string().regex(/^(0|[1-9][0-9]{0,15})$/);
 const time = z.int().positive();
+// The reason the supervision timer records when it stops a pool over a hold
+// still unconfirmed after the 120 s threshold.
+export const SUPERVISION_STOP = 'unconfirmed after transport deadline';
+/**
+ * SQL predicate over a history row aliased `h`: a supervision timer stop that
+ * a later owner `reinstate` event lists in its `covers`. Only such stops (and
+ * operator suspensions) stop blocking conservative authorization.
+ */
+export const reinstatedStop = (h: string) =>
+  `(${h}.action='stop' AND ${h}.detail='${JSON.stringify(SUPERVISION_STOP)}' AND EXISTS (SELECT 1 FROM history r WHERE r.pool=${h}.pool AND r.action='reinstate' AND r.seq>${h}.seq AND EXISTS (SELECT 1 FROM json_each(r.detail,'$.covers') c WHERE c.value=${h}.seq)))`;
+export const reinstateInput = z.strictObject({
+  reason: z.string().trim().min(1).max(1000),
+  proof: hash,
+});
+export type ReinstateResult =
+  | { reinstated: true; covers: number[]; revision: number }
+  | { reinstated: false; refused: string };
 export const grantSchema = z.strictObject({
   credentialHash: hash,
   poolId: identifier,
@@ -690,17 +707,21 @@ export class Ledger {
           return false;
         const last = this.db
           .query<
-            { action: string },
+            { action: string; detail: string },
             [string]
-          >('SELECT action FROM history WHERE pool=? ORDER BY seq DESC LIMIT 1')
+          >('SELECT action,detail FROM history WHERE pool=? ORDER BY seq DESC LIMIT 1')
           .get(pool);
+        // An owner reinstate for this very statement may sit between the
+        // statement and the authorization; it never authorizes by itself.
+        const reinstatedFor =
+          last?.action === 'reinstate' && JSON.parse(last.detail).revision === g.revision;
         if (
-          last?.action !== 'statement' ||
+          (last?.action !== 'statement' && !reinstatedFor) ||
           this.db
             .query(
-              "SELECT 1 FROM history WHERE pool=? AND (action='variance' OR (action='stop' AND (detail!=? OR at>?)) OR (action='conservative' AND json_extract(detail,'$.proof')=?))",
+              `SELECT 1 FROM history h WHERE h.pool=? AND (h.action='variance' OR (h.action='stop' AND (h.at>? OR NOT (h.detail=? OR ${reinstatedStop('h')}))) OR (h.action='conservative' AND json_extract(h.detail,'$.proof')=?))`,
             )
-            .get(pool, JSON.stringify('operator'), g.observedAt, permit.proof)
+            .get(pool, g.observedAt, JSON.stringify('operator'), permit.proof)
         )
           return false;
         const opening = this.opening(g);
@@ -901,6 +922,143 @@ export class Ledger {
       })
       .immediate();
   }
+  /**
+   * Owner reinstatement of a pool stopped by the supervision timer. It records
+   * an auditable event that lets a later authorize-conservative treat the
+   * covered timer stops as cleared; it never authorizes by itself. Every
+   * other stop kind, and any variance, stays permanently blocking.
+   */
+  reinstate(pool: string, raw: unknown): ReinstateResult {
+    const refuse = (refused: string): ReinstateResult => ({ reinstated: false, refused });
+    const parsed = reinstateInput.safeParse(raw);
+    if (!parsed.success)
+      return refuse('stdin must be {"reason": non-empty string, "proof": sha256 hex}');
+    const { reason, proof } = parsed.data;
+    return this.db
+      .transaction((): ReinstateResult => {
+        const cur = this.current(pool);
+        if (!cur) return refuse('unknown pool');
+        if (!cur.stopped) return refuse('pool is not stopped');
+        type Row = { seq: number; at: number; action: string; detail: string };
+        const variance = this.db
+          .query<Row, [string]>(
+            "SELECT seq,at,action,detail FROM history WHERE pool=? AND action='variance' ORDER BY seq LIMIT 1",
+          )
+          .get(pool);
+        if (variance) return refuse(`variance #${variance.seq} is permanently non-reinstatable`);
+        const operator = JSON.stringify('operator');
+        const timer = JSON.stringify(SUPERVISION_STOP);
+        // Any stop not already cleared, anywhere in the pool's history.
+        const blocking = this.db
+          .query<Row, [string, string, string]>(
+            `SELECT h.seq,h.at,h.action,h.detail FROM history h WHERE h.pool=? AND h.action='stop'
+             AND h.detail!=? AND h.detail!=? AND NOT ${reinstatedStop('h')} ORDER BY h.seq LIMIT 1`,
+          )
+          .get(pool, operator, timer);
+        if (blocking) {
+          const d = JSON.parse(blocking.detail);
+          const label = typeof d === 'string' ? d : d && d.restore ? 'restore' : blocking.detail;
+          return refuse(`stop #${blocking.seq} (${label}) is permanently non-reinstatable`);
+        }
+        const lastAuth =
+          this.db
+            .query<{ seq: number }, [string]>(
+              "SELECT seq FROM history WHERE pool=? AND action='conservative' ORDER BY seq DESC LIMIT 1",
+            )
+            .get(pool)?.seq ?? 0;
+        const stops = this.db
+          .query<Row, [string, number]>(
+            "SELECT seq,at,action,detail FROM history WHERE pool=? AND action='stop' AND seq>? ORDER BY seq",
+          )
+          .all(pool, lastAuth);
+        // Fail closed on anything other than the two stop kinds this covers.
+        const odd = stops.find((s) => s.detail !== operator && s.detail !== timer);
+        if (odd) return refuse(`stop #${odd.seq} is permanently non-reinstatable`);
+        const timed = stops.filter((s) => s.detail === timer);
+        // Timer stops before the last authorization are already covered.
+        const uncovered = this.db
+          .query<{ seq: number }, [string, string, number]>(
+            `SELECT h.seq FROM history h WHERE h.pool=? AND h.action='stop' AND h.detail=? AND h.seq<=? AND NOT ${reinstatedStop('h')} LIMIT 1`,
+          )
+          .get(pool, timer, lastAuth);
+        if (uncovered)
+          return refuse(`stop #${uncovered.seq} predates the last authorization and is uncovered`);
+        if (!timed.length)
+          return refuse(
+            'no supervision stop since the last authorization; authorize-conservative applies directly',
+          );
+        const open = this.db
+          .query<{ n: number }, [string]>(
+            'SELECT count(*) AS n FROM attempts WHERE pool=? AND paid IS NULL',
+          )
+          .get(pool)!.n;
+        if (open) return refuse(`${open} open attempt(s); resolve every hold first`);
+        // Every hold open when the timer stopped must have been resolved by the
+        // owner through resolve with proof, not by a late settlement.
+        for (const s of timed) {
+          const held = this.db
+            .query<{ id: string }, [string, number, number]>(
+              `SELECT json_extract(i.detail,'$.id') AS id FROM history i WHERE i.pool=? AND i.action='intent' AND i.seq<?
+               AND NOT EXISTS (SELECT 1 FROM history t WHERE t.pool=i.pool AND t.action='settled' AND t.seq<? AND json_extract(t.detail,'$.id')=json_extract(i.detail,'$.id'))`,
+            )
+            .all(pool, s.seq, s.seq);
+          for (const { id } of held) {
+            if (
+              !this.db
+                .query(
+                  "SELECT 1 FROM history WHERE pool=? AND action='operator-resolution' AND seq>? AND json_extract(detail,'$.id')=?",
+                )
+                .get(pool, s.seq, id)
+            )
+              return refuse(`hold ${id} open at stop #${s.seq} was not resolved through resolve`);
+          }
+        }
+        const latestStop = stops[stops.length - 1]!;
+        const statement = this.db
+          .query<{ seq: number; detail: string }, [string]>(
+            "SELECT seq,detail FROM history WHERE pool=? AND action='statement' ORDER BY seq DESC LIMIT 1",
+          )
+          .get(pool);
+        const before = this.db
+          .query<{ detail: string }, [string, number]>(
+            "SELECT detail FROM history WHERE pool=? AND action='statement' AND seq<? ORDER BY seq DESC LIMIT 1",
+          )
+          .get(pool, latestStop.seq);
+        if (!statement || !before || statement.seq < latestStop.seq)
+          return refuse(`no statement imported after stop #${latestStop.seq}`);
+        const g = cur.grant;
+        const prior = grantSchema.parse(JSON.parse(before.detail));
+        if (
+          g.revision <= prior.revision ||
+          g.generation !== prior.generation ||
+          g.manifestHash !== prior.manifestHash
+        )
+          return refuse(
+            'the fresh statement needs a higher revision and the same generation and manifestHash',
+          );
+        if (g.observedAt < latestStop.at)
+          return refuse(`the fresh statement was observed before stop #${latestStop.seq}`);
+        if (
+          this.db
+            .query(
+              "SELECT 1 FROM history WHERE pool=? AND action='reinstate' AND json_extract(detail,'$.proof')=?",
+            )
+            .get(pool, proof)
+        )
+          return refuse('proof already used by an earlier reinstate');
+        const covers = stops.map((s) => s.seq);
+        this.event(pool, 'reinstate', {
+          reason,
+          proof,
+          covers,
+          stops: stops.map((s) => ({ seq: s.seq, at: s.at, reason: JSON.parse(s.detail) })),
+          revision: g.revision,
+          at: Date.now(),
+        });
+        return { reinstated: true, covers, revision: g.revision };
+      })
+      .immediate();
+  }
   unused(consumer: string, key: string) {
     return !this.db
       .query('SELECT 1 FROM attempts WHERE consumer=? AND request=?')
@@ -951,6 +1109,13 @@ export class Ledger {
               : usable <= 0n
                 ? 'exhausted'
                 : 'ready';
+      const reinstate = this.db
+        .query<
+          { seq: number; at: number; detail: string },
+          [string]
+        >("SELECT seq,at,detail FROM history WHERE pool=? AND action='reinstate' ORDER BY seq DESC LIMIT 1")
+        .get(pool);
+      const r = reinstate && JSON.parse(reinstate.detail);
       return {
         poolId: pool,
         revision: g.revision,
@@ -966,6 +1131,10 @@ export class Ledger {
         reportedPaidNanos: report?.paidDeltaNanos ?? null,
         reportedAt: report?.observedAt ?? null,
         reconciled,
+        // The owner's latest reinstate; history carries its reason and proof.
+        lastReinstate: reinstate
+          ? { seq: reinstate.seq, at: reinstate.at, revision: r.revision, covers: r.covers }
+          : null,
       };
     })();
   }

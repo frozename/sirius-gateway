@@ -136,9 +136,11 @@ export function refuseLive(
 }
 
 // Picks the rehearsal pool per provider kind from a ledger copy. A pool id
-// whose history holds a non-operator stop or a variance can never be
-// re-authorized for conservative dispatch, so it is retired: it is ignored
-// and reported. Exactly one serviceable pool per kind must remain.
+// whose history holds a variance, or a non-operator stop that no owner
+// reinstate covers, cannot be re-authorized for conservative dispatch as it
+// stands, so it is treated as retired: it is ignored and reported. A
+// supervision stop the owner has not reinstated yet counts as retired here.
+// Exactly one serviceable pool per kind must remain.
 export function selectPools(
   rows: { pool: string; kind: string }[],
   retired: Set<string>,

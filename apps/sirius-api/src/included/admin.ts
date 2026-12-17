@@ -53,6 +53,8 @@ export function admin([cmd, target, ...rest]: string[], input?: unknown): unknow
           .parse(input);
         return db.resolveHeld(identifier.parse(target), id, BigInt(actualNanos), proof);
       }
+      case 'reinstate':
+        return db.reinstate(identifier.parse(target), input);
       case 'lot-status':
         return db.lotStatus(identifier.parse(target));
       case 'revoke-lot':
@@ -113,6 +115,7 @@ if (import.meta.main) {
         'body',
         'import',
         'resolve',
+        'reinstate',
         'resume',
         'reconcile',
         'window',
@@ -122,6 +125,11 @@ if (import.meta.main) {
     );
     console.log(JSON.stringify(result));
     if (result === false) process.exitCode = 1;
+    // A refused reinstate names the blocking stop; it carries no secrets.
+    if (result && typeof result === 'object' && 'refused' in result) {
+      console.error('Reinstate refused: ' + String(result.refused));
+      process.exitCode = 1;
+    }
   } catch {
     console.error(
       'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',

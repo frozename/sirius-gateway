@@ -19,7 +19,8 @@
 //   5 each faulted upstream mode (error, timeout, network failure) leaves exactly the documented durable hold
 //   6 zero open attempts apart from those documented holds
 // plus two supporting drills: S (one dispatch holds the single in-flight slot)
-// and R (the owner's resolution of a durable hold at a terminal).
+// and R (the owner's resolution of a durable hold at a terminal, including
+// reinstating a pool id after a supervision stop).
 import 'reflect-metadata';
 import { Database } from 'bun:sqlite';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -29,6 +30,7 @@ import { IncludedService } from '../../../../../../apps/sirius-api/src/included/
 import { admin } from '../../../../../../apps/sirius-api/src/included/admin.ts';
 import { digest, loadIncluded } from '../../../../../../apps/sirius-api/src/included/config.ts';
 import { bound } from '../../../../../../libs/sirius-policy/src/credits/pricing.ts';
+import { reinstatedStop } from '../../../../../../libs/sirius-policy/src/credits/ledger.ts';
 import { fake } from '../events';
 import { EXPOSURE, checkTemplate, parseArgs, refuseLive, renderClients, selectPools } from './kit';
 
@@ -441,7 +443,7 @@ try {
       const retired = new Set(
         db
           .query<{ pool: string }, [string]>(
-            "SELECT DISTINCT pool FROM history WHERE (action='stop' AND detail!=?) OR action='variance'",
+            `SELECT DISTINCT h.pool FROM history h WHERE (h.action='stop' AND h.detail!=? AND NOT ${reinstatedStop('h')}) OR h.action='variance'`,
           )
           .all(JSON.stringify('operator'))
           .map((r) => r.pool),
@@ -683,11 +685,38 @@ try {
       }) === true && audit(pool).openAttempts === 0,
       'resolve after supervision stop',
     );
+    // Without reinstate the timer stop keeps the pool id refused.
     await restate(pool, G + 1, false);
     must(audit(pool).state === 'suspended', 'pool served after a supervision stop');
+    const reinstated = admin(['reinstate', pool], {
+      reason: 'synthetic final liability matched the held attempt',
+      proof: digest('synthetic owner evidence, supervised'),
+    }) as Record<string, any>;
+    must(reinstated.reinstated === true, 'reinstate refused: ' + reinstated.refused);
+    // Reinstate records the owner's decision only; it never authorizes.
+    must(
+      audit(pool).state === 'suspended' &&
+        audit(pool).lastReinstate?.revision === reinstated.revision,
+      'reinstate changed the serving state or left no audit trail',
+    );
+    must(
+      admin(['authorize-conservative', pool], {
+        revision: reinstated.revision,
+        manifestHash: loadIncluded().manifestHash,
+        proof: digest('rehearsal permit after reinstate'),
+      }) === true,
+      'authorize-conservative refused after reinstate',
+    );
+    must(audit(pool).state === 'ready', 'supervised: pool not ready after reinstate');
+    const served = await call(
+      'responses',
+      tokens.agentO,
+      await fresh('responses', 'after reinstate'),
+    );
+    must(served.status === 200 && openAttempts().length === 0, 'supervised: call did not settle');
     record(
       'R',
-      'after a supervision stop for an overdue hold: resolve succeeds, but authorize-conservative stays refused for that pool id (documented)',
+      'after a supervision stop for an overdue hold: resolve -> fresh statement (authorize-conservative refused) -> reinstate -> authorize-conservative -> next call settled',
     );
     process.env.SIRIUS_INCLUDED_DB = main;
   }
