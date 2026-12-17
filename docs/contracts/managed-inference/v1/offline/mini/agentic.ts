@@ -113,45 +113,68 @@ export async function agenticRoundTrip(pkg: string, parent: string) {
     )
       throw Error('agentic enrolment');
   }
-  const placeholder = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
-  const port = placeholder.port;
-  await placeholder.stop(true);
-  const sirius = Bun.spawn(
-    [
-      process.execPath,
-      '--no-install',
-      '--no-env-file',
-      '--preload',
-      pkg + '/fiction.ts',
-      pkg + '/sirius.js',
-    ],
-    {
-      cwd: dir,
-      env: {
-        ...env,
-        ...db,
-        SIRIUS_HOST: '127.0.0.1',
-        SIRIUS_PROFILE: 'included-loopback',
-        SIRIUS_PORT: String(port),
-        SIRIUS_INCLUDED_ENABLE: '1',
-        // Lets the test provider answer tool-bearing bodies; only this
-        // disposable instance sets it.
-        OFFLINE_AGENTIC: 'yes',
+  // The port is reserved by holding a listener on port 0 until just before the
+  // instance is spawned; the instance cannot inherit the socket, so a port lost in that
+  // window is detected (the instance exits or another server answers) and
+  // the launch is retried on a fresh port.
+  const launch = (port: number) =>
+    Bun.spawn(
+      [
+        process.execPath,
+        '--no-install',
+        '--no-env-file',
+        '--preload',
+        pkg + '/fiction.ts',
+        pkg + '/sirius.js',
+      ],
+      {
+        cwd: dir,
+        env: {
+          ...env,
+          ...db,
+          SIRIUS_HOST: '127.0.0.1',
+          SIRIUS_PROFILE: 'included-loopback',
+          SIRIUS_PORT: String(port),
+          SIRIUS_INCLUDED_ENABLE: '1',
+          // Lets the test provider answer tool-bearing bodies; only this
+          // disposable instance sets it.
+          OFFLINE_AGENTIC: 'yes',
+        },
+        stdout: 'ignore',
+        stderr: 'inherit',
       },
-      stdout: 'ignore',
-      stderr: 'inherit',
-    },
-  );
-  const base = 'http://127.0.0.1:' + port;
+    );
+  // Ours only if our process is alive and the listener knows our token.
+  const ours = async (child: Bun.Subprocess, base: string) => {
+    for (let i = 0; i < 80 && child.exitCode === null; i++) {
+      const r = await fetch(base + '/included/v1/capacity', {
+        headers: { authorization: 'Bearer ' + tokens.messages },
+        signal: AbortSignal.timeout(500),
+      }).catch(() => null);
+      if (r?.status === 200 && child.exitCode === null) return true;
+      await r?.body?.cancel();
+      await Bun.sleep(50);
+    }
+    return false;
+  };
+  let sirius: Bun.Subprocess | undefined;
+  let base = '';
+  for (let attempt = 0; attempt < 5 && !base; attempt++) {
+    const placeholder = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+    const port = placeholder.port!;
+    await placeholder.stop(true);
+    const child = launch(port);
+    if (await ours(child, 'http://127.0.0.1:' + port)) {
+      sirius = child;
+      base = 'http://127.0.0.1:' + port;
+    } else {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    }
+  }
+  if (!sirius || !base) throw Error('agentic instance not ready');
   const lines: string[] = [];
   try {
-    let up = false;
-    for (let i = 0; i < 80 && !up; i++) {
-      up = !!(await fetch(base + '/health', { signal: AbortSignal.timeout(500) }).catch(() => null))
-        ?.ok;
-      if (!up) await Bun.sleep(50);
-    }
-    if (!up) throw Error('agentic instance not ready');
     const fixture = async (route: 'messages' | 'responses', n: number) => {
       const body = await Bun.file(pkg + `/agentic-${route}-turn${n}.json`).json();
       body.model = REVIEW[route];
