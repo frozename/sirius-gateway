@@ -15,7 +15,8 @@
     "typecheck": "bunx tsc --noEmit",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
     "format": "bunx prettier --write \"**/*.{ts,json,md}\"",
-    "policy:check": "bun apps/sirius-api/src/included/policy-check.ts"
+    "policy:check": "bun apps/sirius-api/src/included/policy-check.ts",
+    "rehearse:tier-raise": "bun docs/contracts/managed-inference/v1/offline/tier-raise/rehearse.ts"
   },
   "devDependencies": {
     "@nestjs/common": "^11.1.0",
