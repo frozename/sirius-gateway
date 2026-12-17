@@ -1173,7 +1173,7 @@ export class Ledger {
           .get(pool, now - 120000);
         if (overdue) {
           alerts.push('overdue');
-          if (!cur.stopped) this.stop(pool, 'unconfirmed after transport deadline');
+          if (!cur.stopped) this.stop(pool, SUPERVISION_STOP);
         }
         const report = this.audit(pool);
         if (!report.reconciled) alerts.push('unreconciled');
