@@ -144,15 +144,33 @@ export async function agenticRoundTrip(pkg: string, parent: string) {
         stderr: 'inherit',
       },
     );
-  // Ours only if our process is alive and the listener knows our token.
+  // Ours only if our process is alive and, for each of our tokens, the
+  // listener answers a capacity body that lists exactly that token's review
+  // alias. A foreign listener on the port cannot know the random tokens or
+  // the per-client aliases, so it cannot pass.
+  const listsOwnAlias = (body: unknown, alias: string) => {
+    const resources = (body as { resources?: unknown } | null)?.resources;
+    return (
+      Array.isArray(resources) &&
+      resources.length === 1 &&
+      (resources[0] as { resource?: unknown })?.resource === alias
+    );
+  };
   const ours = async (child: Bun.Subprocess, base: string) => {
-    for (let i = 0; i < 80 && child.exitCode === null; i++) {
+    const capacity = async (route: 'messages' | 'responses') => {
       const r = await fetch(base + '/included/v1/capacity', {
-        headers: { authorization: 'Bearer ' + tokens.messages },
+        headers: { authorization: 'Bearer ' + tokens[route] },
         signal: AbortSignal.timeout(500),
       }).catch(() => null);
-      if (r?.status === 200 && child.exitCode === null) return true;
-      await r?.body?.cancel();
+      if (r?.status !== 200) {
+        await r?.body?.cancel();
+        return false;
+      }
+      return listsOwnAlias(await r.json().catch(() => null), REVIEW[route]);
+    };
+    for (let i = 0; i < 80 && child.exitCode === null; i++) {
+      if ((await capacity('messages')) && (await capacity('responses')) && child.exitCode === null)
+        return true;
       await Bun.sleep(50);
     }
     return false;
