@@ -35,11 +35,21 @@ function scratch() {
   chmodSync(d, 0o700);
   return d;
 }
+// The child gets no HOME or XDG_CACHE_HOME. On Linux, Bun then puts its
+// runtime transpiler cache at $TMPDIR/bun/@t@ (macOS resolves a home cache
+// instead), which would show up as a leftover in the directory under check.
+// Point that cache at its own directory, outside the checked TMPDIR, so the
+// leftover check still sees everything the driver itself writes there.
 function run(args: string[], env: Record<string, string> = {}) {
   const tmp = scratch();
   const r = Bun.spawnSync([process.execPath, driver, ...args], {
     cwd: root,
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMPDIR: tmp, ...env },
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      TMPDIR: tmp,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: scratch(),
+      ...env,
+    },
     stdout: 'pipe',
     stderr: 'pipe',
   });
