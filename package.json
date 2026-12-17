@@ -14,7 +14,8 @@
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "lint": "bunx eslint \"{apps,libs}/**/src/**/*.ts\"",
-    "format": "bunx prettier --write \"**/*.{ts,json,md}\""
+    "format": "bunx prettier --write \"**/*.{ts,json,md}\"",
+    "policy:check": "bun apps/sirius-api/src/included/policy-check.ts"
   },
   "devDependencies": {
     "@nestjs/common": "^11.1.0",
