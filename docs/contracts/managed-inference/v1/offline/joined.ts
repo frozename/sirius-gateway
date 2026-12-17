@@ -7,12 +7,13 @@ import {
 } from '../../../../../apps/sirius-api/src/included/config.ts';
 import { Ledger } from '../../../../../libs/sirius-policy/src/credits/ledger.ts';
 import { fake } from './events';
-const [llama, pen, pi] = process.argv.slice(2);
+const [llama, pen, pi] = process.argv.slice(2) as [string, string, string];
 const { startAgentServer } = await import(llama + '/packages/remote/src/server/serve.ts');
 const { includedCostStatus, includedCapacity, includedForecast } = await import(
   llama + '/packages/remote/src/config/managed-sirius-client.ts'
 );
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
 if (process.env.NODE_ENV !== 'test' || !process.env.HOME || !pi)
   throw Error('requires isolated test home and three checkout paths');
 const root = mkdtempSync(process.env.HOME! + '/isolated-'),
@@ -175,7 +176,7 @@ await Bun.write(
 );
 const agent = startAgentServer({ tokenHash: digest(crypto.randomUUID()) });
 try {
-  if ((await includedCapacity()).filter((p) => p.available).length !== 2)
+  if ((await includedCapacity()).filter((p: any) => p.available).length !== 2)
     throw Error('expected two approved aliases');
   let probeTime = Date.now();
   const { createLocalSeatHealthService, LOCAL_SEAT_HEALTH_TTL_MS } = await import(
@@ -215,7 +216,7 @@ try {
     const r = await fetch(agent.url + '/included/v1/capacity', {
       headers: { authorization: 'Bearer ' + benchToken },
     });
-    return (await r.json()).resources[0].eligibleForBackgroundWork;
+    return ((await r.json()) as any).resources[0].eligibleForBackgroundWork;
   };
   if (await background()) throw Error('background without surplus');
   if (
@@ -245,7 +246,7 @@ try {
     serviceLimitNanos: '400000000',
   });
   if (
-    !db.schedule(forecasts.find((p) => p.poolId === 'review-a')?.backgroundWindow) ||
+    !db.schedule(forecasts.find((p: any) => p.poolId === 'review-a')?.backgroundWindow) ||
     !(await background())
   )
     throw Error('missing adaptive capacity');
@@ -254,7 +255,7 @@ try {
   if (
     cut.length !== 2 ||
     cut.some(
-      (p) =>
+      (p: any) =>
         !p.matched ||
         p.available !== (p.pool?.poolId === 'review-a') ||
         p.pool?.reconciliation?.reconciled !== p.available,
@@ -275,23 +276,24 @@ try {
       });
       if (!r.ok || !(await r.text()).includes('response.completed'))
         throw Error('timing fixture failed');
-      if (n >= 8) timings[i].push(performance.now() - start);
+      if (n >= 8) timings[i]!.push(performance.now() - start);
     }
   for (const t of timings) {
     t.sort((a, b) => a - b);
     console.log('mock SSE median p95', t[19], t[37]);
   }
-  if ((await includedCapacity()).some((p) => p.available)) throw Error('spent approval advertised');
+  if ((await includedCapacity()).some((p: any) => p.available))
+    throw Error('spent approval advertised');
   const status = await includedCostStatus();
   if (
     status.length !== 2 ||
     status.some(
-      (p) => !p.matched || p.available || p.pool?.reconciliation?.reconciled !== p.available,
+      (p: any) => !p.matched || p.available || p.pool?.reconciliation?.reconciled !== p.available,
     )
   )
     throw Error('status mismatch');
   console.log('matched', status.length, 'aliases', (await includedCapacity()).length);
-  const times = [[], []];
+  const times: number[][] = [[], []];
   for (let n = 0; n < 220; n++)
     for (const i of [n % 2, 1 - (n % 2)]) {
       const start = performance.now();
@@ -300,7 +302,7 @@ try {
       });
       if (!r.ok) throw Error('bad status');
       await r.json();
-      if (n >= 20) times[i].push(performance.now() - start);
+      if (n >= 20) times[i]!.push(performance.now() - start);
     }
   for (const t of times) {
     t.sort((a, b) => a - b);
@@ -316,8 +318,11 @@ try {
       'CONSERVATIVE_INCLUDED_ONLY',
     ),
   );
+  // The agentic tool-loop phase runs at the go-live kit exposure: review tier,
+  // maxOutput 4096, opt-in and allowFunctions on, one in-flight slot per pool.
   const agentA = crypto.randomUUID(),
     agentO = crypto.randomUUID();
+  const review = { messages: 'anthropic-review', responses: 'openai-review' };
   await Bun.write(
     policy2,
     JSON.stringify({
@@ -326,9 +331,9 @@ try {
         {
           name: 'agent-a',
           classification: 'project-source',
-          aliases: ['anthropic-fast'],
+          aliases: [review.messages],
           projects: ['approved-project'],
-          limitNanos: '2000000000',
+          limitNanos: '40000000000',
           maxOutput: 4096,
           approvals: [],
           agentic: true,
@@ -338,9 +343,9 @@ try {
         {
           name: 'agent-o',
           classification: 'project-source',
-          aliases: ['openai-fast'],
+          aliases: [review.responses],
           projects: ['approved-project'],
-          limitNanos: '2000000000',
+          limitNanos: '40000000000',
           maxOutput: 4096,
           approvals: [],
           agentic: true,
@@ -373,11 +378,13 @@ try {
           observedAt: now,
           expiresAt: now + 86400000,
           evidenceUntil: now + 3600000,
-          grantNanos: '10000000000',
-          remainingNanos: '10000000000',
-          limitNanos: '9000000000',
+          // Each review-tier turn reserves its worst-case bound, so the
+          // synthetic grant leaves headroom for one turn at a time.
+          grantNanos: '60000000000',
+          remainingNanos: '60000000000',
+          limitNanos: '50000000000',
           externalNanos: '0',
-          marginNanos: '5010000000',
+          marginNanos: '6010000000',
           proof: digest('offline'),
           isolated: true,
           noPaidLiability: true,
@@ -394,29 +401,93 @@ try {
       )
         throw Error('conservative grant');
     }
-    const fixture = async (route: string, n: number) =>
-      Bun.file(import.meta.dir + `/fixtures/agentic-${route}-turn${n}.json`).json();
+    const fixture = async (route: 'messages' | 'responses', n: number) => {
+      const body = await Bun.file(
+        import.meta.dir + `/fixtures/agentic-${route}-turn${n}.json`,
+      ).json();
+      body.model = review[route];
+      return body;
+    };
+    const post = (route: string, token: string, body: unknown) =>
+      fetch(direct + '/included/v1/' + route, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const attempts = () =>
+      conservative.providers.map((p: any) => {
+        const s = db2.status(p.poolId);
+        return s.heldNanos + '/' + s.spentNanos;
+      });
+    // Row counts, read on a separate read-only connection, so a refusal that
+    // writes and immediately settles a zero-cost attempt is still caught.
+    const rows = () => {
+      const ro = new Database(ledger2, { readonly: true });
+      try {
+        const n = (t: 'attempts' | 'history') =>
+          ro.query<{ n: number }, []>('SELECT count(*) AS n FROM ' + t).get()!.n;
+        return { attempts: n('attempts'), history: n('history') };
+      } finally {
+        ro.close();
+      }
+    };
     for (const [route, token, marker] of [
       ['messages', agentA, 'tool_use'],
       ['responses', agentO, 'function_call'],
     ] as const) {
-      for (const n of [1, 2]) {
-        const r = await fetch(direct + '/included/v1/' + route, {
-          method: 'POST',
-          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-          body: JSON.stringify(await fixture(route, n)),
-        });
+      // A full client-side tool loop: tool call, tool result, final answer.
+      // Every turn is its own reservation and settles before the next.
+      for (const n of [1, 2, 3]) {
+        const prior = rows().attempts;
+        const r = await post(route, token, await fixture(route, n));
         const text = await r.text();
         if (!r.ok || !text.includes(n === 1 ? marker : 'APPROVED'))
           throw Error('agentic ' + route + ' turn ' + n + ' failed');
+        if (conservative.providers.some((p: any) => db2.status(p.poolId).heldNanos !== '0'))
+          throw Error('agentic ' + route + ' turn ' + n + ' left a hold');
+        if (rows().attempts !== prior + 1)
+          throw Error('agentic ' + route + ' turn ' + n + ' did not write exactly one attempt');
       }
+      const before = attempts();
+      const counted = rows();
+      // The request hash, not Idempotency-Key, is the dedupe key: an identical
+      // resend is refused before any reservation.
+      const resend = await post(route, token, await fixture(route, 1));
+      if (resend.status !== 409 || !(await resend.text()).includes('admission_refused'))
+        throw Error('agentic ' + route + ' identical resend admitted');
+      // A secret-shaped tool result is refused before the ledger is touched.
+      const leak = await fixture(route, 2);
+      const secretShaped = ['sk', 'joined', 'synthetic', 'value'].join('-');
+      for (const item of leak.messages ?? leak.input)
+        if (item.type === 'function_call_output') item.output = secretShaped;
+        else if (Array.isArray(item.content))
+          for (const b of item.content) if (b.type === 'tool_result') b.content = secretShaped;
+      const refused = await post(route, token, leak);
+      if (refused.status !== 403 || !(await refused.text()).includes('unapproved_input'))
+        throw Error('agentic ' + route + ' secret tool result admitted');
+      const after = rows();
+      if (
+        attempts().join() !== before.join() ||
+        after.attempts !== counted.attempts ||
+        after.history !== counted.history
+      )
+        throw Error('agentic ' + route + ' refusal reached the ledger');
+      console.log(
+        'agentic',
+        route,
+        'three turns settled (1 attempt each), resend 409, secret tool result 403, attempts',
+        after.attempts,
+        'history',
+        after.history,
+        'unchanged',
+      );
     }
     for (const p of conservative.providers) {
       const state = db2.status(p.poolId);
       console.log('agentic', p.kind, state.heldNanos, state.spentNanos);
       if (state.spentNanos === '0' || state.heldNanos !== '0') process.exitCode = 1;
     }
-    console.log('agentic two-turn loops settled');
+    console.log('agentic review-tier tool loops settled');
   } finally {
     db2.close();
   }
