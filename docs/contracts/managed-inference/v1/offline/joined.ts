@@ -316,8 +316,11 @@ try {
       'CONSERVATIVE_INCLUDED_ONLY',
     ),
   );
+  // The agentic tool-loop phase runs at the go-live kit exposure: review tier,
+  // maxOutput 4096, opt-in and allowFunctions on, one in-flight slot per pool.
   const agentA = crypto.randomUUID(),
     agentO = crypto.randomUUID();
+  const review = { messages: 'anthropic-review', responses: 'openai-review' };
   await Bun.write(
     policy2,
     JSON.stringify({
@@ -326,9 +329,9 @@ try {
         {
           name: 'agent-a',
           classification: 'project-source',
-          aliases: ['anthropic-fast'],
+          aliases: [review.messages],
           projects: ['approved-project'],
-          limitNanos: '2000000000',
+          limitNanos: '40000000000',
           maxOutput: 4096,
           approvals: [],
           agentic: true,
@@ -338,9 +341,9 @@ try {
         {
           name: 'agent-o',
           classification: 'project-source',
-          aliases: ['openai-fast'],
+          aliases: [review.responses],
           projects: ['approved-project'],
-          limitNanos: '2000000000',
+          limitNanos: '40000000000',
           maxOutput: 4096,
           approvals: [],
           agentic: true,
@@ -373,11 +376,13 @@ try {
           observedAt: now,
           expiresAt: now + 86400000,
           evidenceUntil: now + 3600000,
-          grantNanos: '10000000000',
-          remainingNanos: '10000000000',
-          limitNanos: '9000000000',
+          // Each review-tier turn reserves its worst-case bound, so the
+          // synthetic grant leaves headroom for one turn at a time.
+          grantNanos: '60000000000',
+          remainingNanos: '60000000000',
+          limitNanos: '50000000000',
           externalNanos: '0',
-          marginNanos: '5010000000',
+          marginNanos: '6010000000',
           proof: digest('offline'),
           isolated: true,
           noPaidLiability: true,
@@ -394,29 +399,64 @@ try {
       )
         throw Error('conservative grant');
     }
-    const fixture = async (route: string, n: number) =>
-      Bun.file(import.meta.dir + `/fixtures/agentic-${route}-turn${n}.json`).json();
+    const fixture = async (route: 'messages' | 'responses', n: number) => {
+      const body = await Bun.file(
+        import.meta.dir + `/fixtures/agentic-${route}-turn${n}.json`,
+      ).json();
+      body.model = review[route];
+      return body;
+    };
+    const post = (route: string, token: string, body: unknown) =>
+      fetch(direct + '/included/v1/' + route, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const attempts = () =>
+      conservative.providers.map((p) => {
+        const s = db2.status(p.poolId);
+        return s.heldNanos + '/' + s.spentNanos;
+      });
     for (const [route, token, marker] of [
       ['messages', agentA, 'tool_use'],
       ['responses', agentO, 'function_call'],
     ] as const) {
-      for (const n of [1, 2]) {
-        const r = await fetch(direct + '/included/v1/' + route, {
-          method: 'POST',
-          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-          body: JSON.stringify(await fixture(route, n)),
-        });
+      // A full client-side tool loop: tool call, tool result, final answer.
+      // Every turn is its own reservation and settles before the next.
+      for (const n of [1, 2, 3]) {
+        const r = await post(route, token, await fixture(route, n));
         const text = await r.text();
         if (!r.ok || !text.includes(n === 1 ? marker : 'APPROVED'))
           throw Error('agentic ' + route + ' turn ' + n + ' failed');
+        if (conservative.providers.some((p) => db2.status(p.poolId).heldNanos !== '0'))
+          throw Error('agentic ' + route + ' turn ' + n + ' left a hold');
       }
+      const before = attempts();
+      // The request hash, not Idempotency-Key, is the dedupe key: an identical
+      // resend is refused before any reservation.
+      const resend = await post(route, token, await fixture(route, 1));
+      if (resend.status !== 409 || !(await resend.text()).includes('admission_refused'))
+        throw Error('agentic ' + route + ' identical resend admitted');
+      // A secret-shaped tool result is refused before the ledger is touched.
+      const leak = await fixture(route, 2);
+      const secretShaped = ['sk', 'joined', 'synthetic', 'value'].join('-');
+      for (const item of leak.messages ?? leak.input)
+        if (item.type === 'function_call_output') item.output = secretShaped;
+        else if (Array.isArray(item.content))
+          for (const b of item.content) if (b.type === 'tool_result') b.content = secretShaped;
+      const refused = await post(route, token, leak);
+      if (refused.status !== 403 || !(await refused.text()).includes('unapproved_input'))
+        throw Error('agentic ' + route + ' secret tool result admitted');
+      if (attempts().join() !== before.join())
+        throw Error('agentic ' + route + ' refusal reached the ledger');
+      console.log('agentic', route, 'three turns settled, resend 409, secret tool result 403');
     }
     for (const p of conservative.providers) {
       const state = db2.status(p.poolId);
       console.log('agentic', p.kind, state.heldNanos, state.spentNanos);
       if (state.spentNanos === '0' || state.heldNanos !== '0') process.exitCode = 1;
     }
-    console.log('agentic two-turn loops settled');
+    console.log('agentic review-tier tool loops settled');
   } finally {
     db2.close();
   }
