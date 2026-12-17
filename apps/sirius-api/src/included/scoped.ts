@@ -279,7 +279,24 @@ const jsonArguments = z
       return false;
     }
   }, 'arguments must be a JSON object');
+// Anthropic can return a thinking block even when the request never enabled
+// thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
+// Only that replayed shape is admitted. The opaque signature/data is bounded
+// only to limit parsing work: it is dropped before scanning or forwarding, so
+// base64-looking content cannot false-positive the secret scan.
+const MAX_THINKING_OPAQUE = 131072;
+const thinkingBlock = z.strictObject({
+  type: z.literal('thinking'),
+  thinking: z.string().max(96000),
+  signature: z.string().max(MAX_THINKING_OPAQUE),
+});
+const redactedThinkingBlock = z.strictObject({
+  type: z.literal('redacted_thinking'),
+  data: z.string().min(1).max(MAX_THINKING_OPAQUE),
+});
 const aBlock = z.discriminatedUnion('type', [
+  thinkingBlock,
+  redactedThinkingBlock,
   z.strictObject({
     type: z.literal('text'),
     text: z.string().min(1).max(96000),
@@ -377,7 +394,7 @@ const anthropicAgentic = z
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
-        if (b.cache_control) breakpoints++;
+        if ('cache_control' in b && b.cache_control) breakpoints++;
         if (b.type === 'text' && blank(b.text))
           ctx.addIssue({ code: 'custom', message: 'blank text' });
         if (b.type === 'tool_use') {
@@ -416,7 +433,9 @@ const anthropicAgentic = z
         msg.content.some(
           (b) =>
             (b.type === 'tool_use' && msg.role !== 'assistant') ||
-            (b.type === 'tool_result' && msg.role !== 'user'),
+            (b.type === 'tool_result' && msg.role !== 'user') ||
+            ((b.type === 'thinking' || b.type === 'redacted_thinking') &&
+              msg.role !== 'assistant'),
         )
       )
         ctx.addIssue({ code: 'custom', message: 'misplaced block' });
@@ -611,14 +630,39 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
-  else wire.system[0].text = system;
+  else {
+    wire.system[0].text = system;
+    // Pi can replay thinking or redacted_thinking even though the agentic
+    // body never enables thinking (see thinkingBlock). Neither opaque value
+    // is scanned or forwarded. Admission has already enforced user boundaries
+    // and strict alternation, so removing an assistant message emptied by
+    // this drop would always leave adjacent user messages; no valid
+    // drop-the-message case exists. Refuse that shape instead of forwarding
+    // empty assistant content or deleting user context.
+    if (
+      wire.messages.some((msg) =>
+        msg.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
+      )
+    ) {
+      let emptied = false;
+      wire.messages = wire.messages.map((msg) => {
+        const content = msg.content.filter(
+          (b) => b.type !== 'thinking' && b.type !== 'redacted_thinking',
+        );
+        if (content.length === 0) emptied = true;
+        return { ...msg, content };
+      });
+      if (emptied) throw Error('thinking-only assistant message');
+    }
+    // prepare() passes this field through on the messages wire. Since the
+    // replay is dropped, the upstream must not require thinking state from
+    // the prior turn or emit another thinking block for the next one.
+    Object.assign(wire, { thinking: { type: 'disabled' } });
+  }
   // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
   // upstream pairs replayed function_call and message item ids with the
   // reasoning item that preceded them, so once any reasoning item is dropped
-  // the item ids go too; call_id alone pairs each call with its output. The
-  // messages route needs no counterpart: agentic bodies cannot enable
-  // thinking, so Pi has no thinking block to replay and any such block is
-  // refused by the block schema.
+  // the item ids go too; call_id alone pairs each call with its output.
   if ('input' in wire && wire.input.some((item) => 'type' in item && item.type === 'reasoning'))
     wire.input = wire.input
       .filter((item) => !('type' in item && item.type === 'reasoning'))
