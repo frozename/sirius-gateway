@@ -38,9 +38,10 @@ const anthropic = z.strictObject({
 const SECRET =
   /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
 
-// Policy refusals (wrong project, secret-shaped material) stay 403; every
-// other agenticBody failure is a shape the upstream would 400 and maps to
-// 422 so the caller can tell "not yours to send" from "cannot be served".
+// Policy refusals (wrong project, non-agentic secret-shaped material, or an
+// unredactable or oversize agentic wire) stay 403; every other agenticBody
+// failure is a shape the upstream would 400 and maps to 422 so the caller can
+// tell "not yours to send" from "cannot be served".
 export class UnapprovedContext extends Error {
   constructor() {
     super('unapproved context');
@@ -611,19 +612,123 @@ const openaiAgentic = z
 // key. The bound caps how deeply containers are descended; beyond it the scan
 // fails closed instead of trusting pathological nesting.
 const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
-function leaked(value: unknown, depth = 0, opaque?: WeakSet<object>): boolean {
-  if (typeof value === 'string') return SECRET.test(value);
+const REDACTED_CREDENTIAL = '[REDACTED:credential]';
+const secretGlobal = () => new RegExp(SECRET.source, 'gi');
+type Redaction = {
+  count: number;
+  opaque: WeakSet<object>;
+  calls: WeakSet<object>;
+};
+function redactString(value: string, state: Redaction) {
+  let matches = 0;
+  const text = value.replace(secretGlobal(), () => {
+    matches++;
+    return REDACTED_CREDENTIAL;
+  });
+  state.count += matches;
+  return text;
+}
+function defineKey(target: Record<string, unknown>, key: string, value: unknown) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+function redactValue(value: unknown, state: Redaction, depth = 0): unknown {
+  if (typeof value === 'string') return redactString(value, state);
   if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
-  if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1, opaque));
-  if (value !== null && typeof value === 'object')
-    // Keys are strings, so the container bound does not apply to them. The
-    // upstream-signed replay bytes are the one exemption: they are verified
-    // upstream rather than client content.
-    return Object.entries(value).some(([k, v]) => {
-      const opaqueField = opaque?.has(value) && (k === 'signature' || k === 'data');
-      return !opaqueField && (leaked(k) || leaked(v, depth + 1, opaque));
-    });
-  return false;
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, state, depth + 1));
+  if (value === null || typeof value !== 'object') return value;
+  const opaqueBlock = state.opaque.has(value);
+  const functionCall = state.calls.has(value);
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const redactedKey = redactString(key, state);
+    if (Object.hasOwn(out, redactedKey)) throw new UnapprovedContext();
+    let next: unknown;
+    if (opaqueBlock && (key === 'signature' || key === 'data')) next = child;
+    else if (functionCall && key === 'arguments' && typeof child === 'string') {
+      const before = state.count;
+      const decoded: unknown = JSON.parse(child);
+      const redacted = redactValue(decoded, state);
+      next = state.count === before ? child : JSON.stringify(redacted);
+    } else next = redactValue(child, state, depth + 1);
+    defineKey(out, redactedKey, next);
+  }
+  return out;
+}
+function redactJoinedRun(blocks: { text: string }[], state: Redaction) {
+  const joined = blocks.map((b) => b.text).join('');
+  const matches: [number, number][] = [];
+  const scan = secretGlobal();
+  for (let match = scan.exec(joined); match; match = scan.exec(joined)) {
+    matches.push([match.index, match.index + match[0].length]);
+    if (match[0].length === 0) scan.lastIndex++;
+  }
+  if (matches.length === 0) return;
+  state.count += matches.length;
+  const starts: number[] = [];
+  let offset = 0;
+  for (const block of blocks) {
+    starts.push(offset);
+    offset += block.text.length;
+  }
+  const spans = matches.map(([start, end]) => {
+    const hit: number[] = [];
+    for (const [i, block] of blocks.entries()) {
+      const blockEnd = starts[i]! + block.text.length;
+      if (start < blockEnd && end > starts[i]!) hit.push(i);
+    }
+    return { start, end, hit };
+  });
+  type Span = (typeof spans)[number];
+  const groups: { spans: Span[]; hit: Set<number> }[] = [];
+  for (const span of spans) {
+    const merged: { spans: Span[]; hit: Set<number> } = {
+      spans: [span],
+      hit: new Set(span.hit),
+    };
+    for (;;) {
+      const index = groups.findIndex((group) =>
+        [...merged.hit].some((hit) => group.hit.has(hit)),
+      );
+      if (index === -1) break;
+      merged.spans.push(...groups[index]!.spans);
+      for (const hit of groups[index]!.hit) merged.hit.add(hit);
+      groups.splice(index, 1);
+    }
+    groups.push(merged);
+  }
+  const original = blocks.map((b) => b.text);
+  for (const group of groups) {
+    const hit = [...group.hit].sort((a, b) => a - b);
+    let exact = false;
+    if (group.spans.length === 1 && hit.length === 2) {
+      const { start, end } = group.spans[0]!;
+      const first = hit[0]!;
+      const second = hit[1]!;
+      const prefix = original[first]!.slice(0, start - starts[first]!);
+      const suffix = original[second]!.slice(end - starts[second]!);
+      for (const candidate of [
+        [prefix + REDACTED_CREDENTIAL, suffix],
+        [prefix, REDACTED_CREDENTIAL + suffix],
+      ])
+        if (candidate.every((text) => text.length > 0 && text.trim().length > 0)) {
+          blocks[first]!.text = candidate[0]!;
+          blocks[second]!.text = candidate[1]!;
+          exact = true;
+          break;
+        }
+    }
+    // Repartitioning a longer or multiply matched span can empty a block the
+    // grammar forbids or move unrelated text across cache-visible boundaries.
+    // Wholesale replacement of only the affected blocks is the bounded
+    // fallback; it can over-redact context but can never leave part of the
+    // match on the wire.
+    if (!exact) for (const i of hit) blocks[i]!.text = REDACTED_CREDENTIAL;
+  }
 }
 // The cap bounds what actually travels on the agentic wire: UTF-8 bytes, not
 // UTF-16 code units. prepare() re-checks it after the upstream model id
@@ -634,7 +739,8 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   if (!projects.includes(body.project)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
-  const { project, ...wire } = body;
+  const { project, ...parsedWire } = body;
+  let wire = parsedWire;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
   else wire.system[0].text = system;
   // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
@@ -651,53 +757,54 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
         delete copy.id;
         return copy;
       });
-  const opaque = new WeakSet<object>();
-  if (!('input' in wire))
+  // IncludedService reaches this preparation only for client.agentic === true;
+  // non-agentic scoped seats keep scopedBody's refuse-on-match path. The live
+  // kit carries no separate redaction knob, so redaction is fixed here.
+  // JSON unicode escapes can hide a secret-shaped key or value from a scan
+  // of the raw text, so function_call arguments are redacted after decoding
+  // and then re-serialized. A credential can also be split across adjacent
+  // text blocks of one message or tool_result, so each maximal run is scanned
+  // as a single string after the per-string pass.
+  const redaction: Redaction = { count: 0, opaque: new WeakSet(), calls: new WeakSet() };
+  if ('input' in wire) {
+    for (const item of wire.input)
+      if ('type' in item && item.type === 'function_call') redaction.calls.add(item);
+  } else {
     for (const msg of wire.messages)
       for (const b of msg.content)
-        if (b.type === 'thinking' || b.type === 'redacted_thinking') opaque.add(b);
-  // JSON unicode escapes can hide a secret-shaped key or value from a scan
-  // of the raw text, so the decoded argument values are scanned too. The
-  // schema already guarantees these parse as objects. A credential can also
-  // be split across adjacent text blocks of one message or tool_result, so
-  // each maximal run of consecutive text blocks is scanned as a single
-  // string too — the per-string scan in leaked() alone would miss it.
-  const decoded: unknown[] = [];
-  const joined: string[] = [];
+        if (b.type === 'thinking' || b.type === 'redacted_thinking') redaction.opaque.add(b);
+  }
+  wire = redactValue(wire, redaction) as typeof wire;
+  const runs: { text: string }[][] = [];
   if ('input' in wire)
     for (const item of wire.input) {
-      if ('type' in item && item.type === 'function_call') decoded.push(JSON.parse(item.arguments));
-      if (!('type' in item) && Array.isArray(item.content))
-        joined.push(item.content.map((b) => b.text).join(''));
-      else if ('type' in item && item.type === 'message')
-        joined.push(item.content.map((b) => b.text).join(''));
+      if (!('type' in item) && Array.isArray(item.content)) runs.push(item.content);
+      else if ('type' in item && item.type === 'message') runs.push(item.content);
       else if ('type' in item && item.type === 'function_call_output' && Array.isArray(item.output))
-        joined.push(item.output.map((b) => b.text).join(''));
+        runs.push(item.output);
     }
   else
     for (const msg of wire.messages) {
-      let run = '';
+      let run: { text: string }[] = [];
       for (const b of msg.content) {
         if (b.type === 'text') {
-          run += b.text;
+          run.push(b);
           continue;
         }
-        if (run) {
-          joined.push(run);
-          run = '';
+        if (run.length) {
+          runs.push(run);
+          run = [];
         }
-        if (b.type === 'tool_result' && Array.isArray(b.content))
-          joined.push(b.content.map((c) => c.text).join(''));
+        if (b.type === 'tool_result' && Array.isArray(b.content)) runs.push(b.content);
       }
-      if (run) joined.push(run);
+      if (run.length) runs.push(run);
     }
-  if (
-    Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES ||
-    leaked(wire, 0, opaque) ||
-    decoded.some((v) => leaked(v)) ||
-    joined.some((v) => SECRET.test(v))
-  )
+  for (const run of runs) redactJoinedRun(run, redaction);
+  if (route === 'responses') openaiAgentic.parse({ ...wire, project });
+  else anthropicAgentic.parse({ ...wire, project });
+  if (Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES)
     throw new UnapprovedContext();
+  if (redaction.count) console.error('agentic redacted ' + redaction.count + ' matches');
   return { project, wire };
 }
 
