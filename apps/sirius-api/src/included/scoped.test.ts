@@ -1,5 +1,11 @@
-import { test, expect } from 'bun:test';
-import { scopedBody, agenticBody, UnapprovedContext } from './scoped';
+import { test, expect, spyOn } from 'bun:test';
+import {
+  scopedBody,
+  agenticBody,
+  credentialShaped,
+  UnapprovedContext,
+  WIRE_CAP_BYTES,
+} from './scoped';
 import { resolve } from 'node:path';
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' only forwards explicit single-turn scoped text', () => {
@@ -177,6 +183,22 @@ interface Fixture {
   messages: FixtureMessage[];
   [key: string]: unknown;
 }
+const SCAN =
+  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+const PLACEHOLDER = '[REDACTED:credential]';
+const redactionLog = () => {
+  const spy = spyOn(console, 'error').mockImplementation(() => {});
+  return {
+    lines: () => spy.mock.calls.map((call) => call.join(' ')),
+    restore: () => spy.mockRestore(),
+  };
+};
+const expectRedactedWire = (wire: unknown) => {
+  const serialized = JSON.stringify(wire);
+  expect(serialized).toContain(PLACEHOLDER);
+  expect(SCAN.test(serialized)).toBe(false);
+  return serialized;
+};
 const turn = (route: string, n: number) =>
   Bun.file(resolve(fixtures, `agentic-${route}-turn${n}.json`)).json() as Promise<Fixture>;
 
@@ -287,7 +309,7 @@ test('captured deployed-client traffic trips no refusal and exercises every acce
 
 for (const route of ['responses', 'messages'] as const) {
   test(
-    route + ' agentic seat still refuses hosted tools, secrets, oversize and drift',
+    route + ' agentic seat still refuses hosted tools, oversize and drift',
     async () => {
       const o = route === 'responses';
       const t1 = await turn(route, 1);
@@ -368,17 +390,6 @@ for (const route of ['responses', 'messages'] as const) {
         });
         expect(() => run(stragglers)).toThrow();
       }
-      const secret = structuredClone(t2);
-      if (o) secret.input.at(-1)!.output = 'api_key = "ak123456789"';
-      else secret.messages.at(-1)!.content[0]!.content = 'api_key = "ak123456789"';
-      expect(() => run(secret)).toThrow();
-      const arg = structuredClone(t2);
-      if (o) arg.input.at(-2)!.arguments = '{"note":"api_key = ak123456789"}';
-      else
-        arg.messages.at(-2)!.content[0]!.input = {
-          path: 'Bearer ' + 'x'.repeat(20),
-        };
-      expect(() => run(arg)).toThrow();
       const oversized = structuredClone(t1);
       if (o) (oversized.input[1]!.content as FixtureItem[])[0]!.text = 'x'.repeat(96001);
       else oversized.messages[0]!.content[0]!.text = 'x'.repeat(96001);
@@ -398,26 +409,136 @@ for (const route of ['responses', 'messages'] as const) {
 }
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic secret scan covers object keys, not only values', async () => {
+  test(route + ' agentic redacts credentials in forwarded content and tool input', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    expect(SCAN.test(JSON.stringify(run(t1).wire))).toBe(false);
+    const credential = 'api_key = "ak123456789"';
+    const cases: [string, Fixture][] = [];
+    const user = structuredClone(t1);
+    if (o) (user.input[1]!.content as FixtureItem[])[0]!.text += '\n' + credential;
+    else user.messages[0]!.content[0]!.text += '\n' + credential;
+    cases.push(['user text', user]);
+    const result = structuredClone(t2);
+    if (o) result.input.at(-1)!.output = 'fixture line one\n' + credential;
+    else result.messages.at(-1)!.content[0]!.content = 'fixture line one\n' + credential;
+    cases.push(['tool result', result]);
+    const argument = structuredClone(t2);
+    if (o)
+      argument.input.find((i) => i.type === 'function_call')!.arguments = JSON.stringify({
+        path: 'fixture.txt',
+        note: credential,
+      });
+    else
+      argument.messages[1]!.content[0]!.input = {
+        path: 'fixture.txt',
+        note: credential,
+      };
+    cases.push(['tool argument', argument]);
+    for (const [label, body] of cases) {
+      const log = redactionLog();
+      try {
+        const { wire } = run(body);
+        expectRedactedWire(wire);
+        expect(log.lines()).toEqual(['agentic redacted 1 matches']);
+      } catch (e) {
+        throw new Error(label + ' was not redacted', { cause: e });
+      } finally {
+        log.restore();
+      }
+    }
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redaction covers object keys, not only values', async () => {
     const o = route === 'responses';
     const t2 = await turn(route, 2);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
     // Secret-shaped property names, e.g. an AWS access key id used as a map key.
     const key = 'AKIAABCDEFGHIJKLMNOP';
+    const schema = (properties: Record<string, unknown>) => ({
+      type: 'object',
+      properties,
+    });
     const keyed = structuredClone(t2);
-    if (o) {
-      keyed.tools[0]!.parameters = {
-        type: 'object',
-        properties: { [key]: { type: 'string' } },
-      };
-    } else {
+    if (o) keyed.tools[0]!.parameters = schema({ [key]: { type: 'string' } });
+    else {
       keyed.messages[1]!.content[0]!.input = { [key]: 'fixture.txt' };
-      keyed.tools[0]!.input_schema = {
-        type: 'object',
-        properties: { [key]: { type: 'string' } },
-      };
+      keyed.tools[0]!.input_schema = schema({ [key]: { type: 'string' } });
     }
-    expect(() => run(keyed)).toThrow();
+    const log = redactionLog();
+    try {
+      const serialized = expectRedactedWire(run(keyed).wire);
+      expect(serialized).not.toContain(key);
+      expect(log.lines()).toEqual([
+        o ? 'agentic redacted 1 matches' : 'agentic redacted 2 matches',
+      ]);
+    } finally {
+      log.restore();
+    }
+    const collision = structuredClone(t2);
+    const properties = {
+      [key]: { type: 'string' },
+      [PLACEHOLDER]: { type: 'string' },
+    };
+    if (o) collision.tools[0]!.parameters = schema(properties);
+    else collision.tools[0]!.input_schema = schema(properties);
+    expect(() => run(collision)).toThrow(UnapprovedContext);
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redaction keeps required names aligned with redacted keys', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const key = 'AK' + 'IA' + 'ABCDEFGH' + 'IJKLMNOP';
+    const properties: Record<string, unknown> = { x: { type: 'string' } };
+    properties[key] = { type: 'string' };
+    const schema = { type: 'object', properties, required: ['x', key] };
+    const body = structuredClone(t1);
+    if (o) body.tools[0]!.parameters = schema;
+    else body.tools[0]!.input_schema = schema;
+    const { wire } = run(body);
+    const forwarded = (wire as { tools: Record<string, unknown>[] }).tools[0]![
+      o ? 'parameters' : 'input_schema'
+    ] as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(Object.keys(forwarded.properties)).toEqual(['x', PLACEHOLDER]);
+    expect(forwarded.required).toEqual(['x', PLACEHOLDER]);
+    expectRedactedWire(wire);
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redaction scans command array elements independently', async () => {
+    const o = route === 'responses';
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const credential = 's' + 'k' + '-' + 'a'.repeat(20);
+    const input = { command: ['x', credential] };
+    const body = structuredClone(t2);
+    if (o)
+      body.input.find((i) => i.type === 'function_call')!.arguments = JSON.stringify(input);
+    else body.messages[1]!.content[0]!.input = input;
+    const { wire } = run(body);
+    const forwarded = (
+      o
+        ? (JSON.parse(
+            (wire as { input: FixtureItem[] }).input.find((i) => i.type === 'function_call')!
+              .arguments!,
+          ) as { command: string[] })
+        : ((wire as { messages: FixtureMessage[] }).messages[1]!.content[0]!.input as {
+            command: string[];
+          })
+    ).command;
+    expect(forwarded).toEqual(['x', PLACEHOLDER]);
+    expectRedactedWire(wire);
   });
 }
 
@@ -510,6 +631,70 @@ for (const route of ['responses', 'messages'] as const) {
       id.input.find((i) => i.type === 'function_call')!.id = 'bad id!';
       expect(() => run(id)).toThrow();
     }
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic credential-shaped constrained ids are policy refusals', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const credential = 'sk-' + 'a'.repeat(20);
+    const invalidGrammar = 'Bearer ' + 'x'.repeat(24);
+    const tool = structuredClone(t1);
+    tool.tools[0]!.name = credential;
+    expect(() => run(tool)).toThrow(UnapprovedContext);
+    const invalidTool = structuredClone(t1);
+    invalidTool.tools[0]!.name = invalidGrammar;
+    expect(() => run(invalidTool)).toThrow(UnapprovedContext);
+    const call = structuredClone(t2);
+    if (o) {
+      const functionCall = call.input.find((i) => i.type === 'function_call')!;
+      const output = call.input.find((i) => i.type === 'function_call_output')!;
+      functionCall.call_id = credential;
+      output.call_id = credential;
+    } else {
+      call.messages[1]!.content[0]!.id = credential;
+      call.messages[2]!.content[0]!.tool_use_id = credential;
+    }
+    expect(() => run(call)).toThrow(UnapprovedContext);
+    const invalidCall = structuredClone(t2);
+    if (o) {
+      const functionCall = invalidCall.input.find((i) => i.type === 'function_call')!;
+      const output = invalidCall.input.find((i) => i.type === 'function_call_output')!;
+      functionCall.call_id = invalidGrammar;
+      output.call_id = invalidGrammar;
+    } else {
+      invalidCall.messages[1]!.content[0]!.id = invalidGrammar;
+      invalidCall.messages[2]!.content[0]!.tool_use_id = invalidGrammar;
+    }
+    expect(() => run(invalidCall)).toThrow(UnapprovedContext);
+    if (o) {
+      const item = structuredClone(t2);
+      item.input.find((i) => i.type === 'function_call')!.id = 'fc_-' + credential;
+      expect(() => run(item)).toThrow(UnapprovedContext);
+      const invalidItem = structuredClone(t2);
+      invalidItem.input.find((i) => i.type === 'function_call')!.id = 'fc_-' + invalidGrammar;
+      expect(() => run(invalidItem)).toThrow(UnapprovedContext);
+    }
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic oversized constrained ids fail as shapes before scanning', async () => {
+    const t1 = await turn(route, 1);
+    const credential = 's' + 'k' + '-' + 'a'.repeat(20);
+    const body = structuredClone(t1);
+    body.tools[0]!.name = 'x'.repeat(200) + '!' + credential;
+    let error: unknown;
+    try {
+      agenticBody(route, body, ['approved-project']);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
   });
 }
 
@@ -607,19 +792,48 @@ test('responses agentic accepts the documented optional status on replayed calls
   expect(() => run(pending)).toThrow();
 });
 
-test('responses agentic scans inside decoded function_call arguments', async () => {
+test('responses agentic redacts inside decoded function_call arguments and re-serializes', async () => {
   const t2 = await turn('responses', 2);
   const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const argumentsOf = (wire: unknown) =>
+    (wire as { input: FixtureItem[] }).input.find((i) => i.type === 'function_call')!.arguments!;
   // \u escapes hide a secret-shaped key from any raw-text scan; the decoded
-  // value must be scanned too.
+  // value must be redacted too.
   const keyed = structuredClone(t2);
   keyed.input.find((i) => i.type === 'function_call')!.arguments =
     '{"\\u0041KIAABCDEFGHIJKLMNOP":"fixture.txt"}';
-  expect(() => run(keyed)).toThrow();
+  expect(argumentsOf(run(keyed).wire)).toBe('{"' + PLACEHOLDER + '":"fixture.txt"}');
   const valued = structuredClone(t2);
   valued.input.find((i) => i.type === 'function_call')!.arguments =
     '{"note":"\\u0042earer fake123456789"}';
-  expect(() => run(valued)).toThrow();
+  expect(argumentsOf(run(valued).wire)).toBe('{"note":"' + PLACEHOLDER + '"}');
+});
+
+test('responses agentic rejects duplicate argument keys in either order', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const credential = 'api_key=' + 'y'.repeat(20);
+  const set = (args: string) => {
+    const body = structuredClone(t2);
+    body.input.find((i) => i.type === 'function_call')!.arguments = args;
+    return body;
+  };
+  for (const args of [
+    '{"note":"' + credential + '","note":"safe"}',
+    '{"note":"safe","note":"' + credential + '"}',
+    '{"\\u006eote":"' + credential + '","note":"safe"}',
+    '{"outer":{"note":"' + credential + '","note":"safe"}}',
+  ]) {
+    let error: unknown;
+    try {
+      run(set(args));
+    } catch (e) {
+      error = e;
+    }
+    // Duplicate keys are a malformed replay shape (422), not a policy refusal.
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
+  }
 });
 
 test('responses agentic arguments must be a bounded JSON object', async () => {
@@ -1008,47 +1222,245 @@ test('responses agentic refuses a function tool with no parameters object', asyn
 });
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic scan catches a credential split across adjacent text blocks', async () => {
+  test(
+    route + ' agentic redaction covers a credential split across adjacent text blocks',
+    async () => {
+      const o = route === 'responses';
+      const t1 = await turn(route, 1);
+      const t2 = await turn(route, 2);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      // Each half alone survives the per-string scan; the join matches it. A
+      // token-shaped credential keeps that true under the byte-level final
+      // invariant, which deliberately fails closed on broader Bearer fragments
+      // that continue into JSON structural bytes.
+      const halves = ['s' + 'k' + '-' + 'abc', 'defghij' + '-' + 'x'.repeat(8)];
+      const solo = (text: string) => {
+        const body = structuredClone(t1);
+        if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
+        else body.messages[0]!.content[0]!.text = text;
+        return body;
+      };
+      for (const h of halves) expect(() => run(solo(h))).not.toThrow();
+      const split = structuredClone(t1);
+      if (o)
+        split.input[1]!.content = halves.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        split.messages[0]!.content = halves.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      expectRedactedWire(run(split).wire);
+      // When the span leaves text on both sides, only the matched span is
+      // replaced: the surrounding context survives in order.
+      const contextual = structuredClone(t1);
+      const withContext = ['before ' + halves[0]!, halves[1] + ' after'];
+      if (o)
+        contextual.input[1]!.content = withContext.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        contextual.messages[0]!.content = withContext.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      const contextualWire = run(contextual).wire;
+      const contextualBlocks = (
+        o
+          ? (contextualWire as { input: FixtureItem[] }).input[1]!.content
+          : (contextualWire as { messages: FixtureMessage[] }).messages[0]!.content
+      ) as FixtureItem[];
+      expect(contextualBlocks.map((b) => b.text).join('')).toBe('before ' + PLACEHOLDER + ' after');
+      // The same split inside a tool_result content array or a
+      // function_call_output output array is redacted identically.
+      const splitResult = structuredClone(t2);
+      if (o)
+        splitResult.input.at(-1)!.output = halves.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        splitResult.messages.at(-1)!.content[0]!.content = halves.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      expectRedactedWire(run(splitResult).wire);
+    },
+  );
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(
+    route + ' agentic redaction covers a credential split across string array elements',
+    async () => {
+      const o = route === 'responses';
+      const t2 = await turn(route, 2);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      const halves = ['before Bearer tok', 'en-' + 'x'.repeat(16) + ' after'];
+      const body = structuredClone(t2);
+      if (o)
+        body.input.find((i) => i.type === 'function_call')!.arguments = JSON.stringify({
+          path: 'fixture.txt',
+          command: halves,
+        });
+      else body.messages[1]!.content[0]!.input = { path: 'fixture.txt', command: halves };
+      const { wire } = run(body);
+      const command = o
+        ? (
+            JSON.parse(
+              (wire as { input: FixtureItem[] }).input.find((i) => i.type === 'function_call')!
+                .arguments!,
+            ) as { command: string[] }
+          ).command
+        : (
+            (wire as { messages: FixtureMessage[] }).messages[1]!.content[0]!.input as {
+              command: string[];
+            }
+          ).command;
+      expect(command).toEqual(['before ' + PLACEHOLDER, ' after']);
+      expect(command.join('')).toBe('before ' + PLACEHOLDER + ' after');
+      expectRedactedWire(wire);
+    },
+  );
+}
+
+test('messages agentic redaction groups 30000 single-slot matches in linear time', () => {
+  const credential = 's' + 'k' + '-' + 'x'.repeat(37);
+  const values = Array.from({ length: 30000 }, () => credential + '/');
+  const body = {
+    project: 'approved-project',
+    model: 'fast',
+    stream: true,
+    max_tokens: 1024,
+    system: [{ type: 'text', text: 'ambient' }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'task' }] }],
+    tools: [{ name: 'read', input_schema: { type: 'object', enum: values } }],
+  };
+  const started = performance.now();
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const elapsed = performance.now() - started;
+  const forwarded = (wire as unknown as { tools: { input_schema: { enum: string[] } }[] }).tools[0]!
+    .input_schema.enum;
+  expect(forwarded).toHaveLength(30000);
+  expect(forwarded.every((value) => value === PLACEHOLDER + '/')).toBe(true);
+  if (elapsed >= 500) throw Error('single-slot span grouping took ' + elapsed + 'ms');
+}, 10000);
+
+test('messages agentic redaction covers a credential split across adjacent tool_result siblings', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  const results = body.messages[6]!.content;
+  expect(results.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
+  results[0]!.content = 'before Bearer tok';
+  results[1]!.content = 'en-' + 'x'.repeat(16) + ' after';
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const forwarded = messagesOf(wire)[6]!.content;
+  expect(forwarded.map((b) => b.content)).toEqual(['before ' + PLACEHOLDER, ' after']);
+  expectRedactedWire(wire);
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redacts the whole private-key armor block or refuses it', async () => {
     const o = route === 'responses';
     const t1 = await turn(route, 1);
-    const t2 = await turn(route, 2);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    // Each half alone survives the per-string scan; the join matches it.
-    const halves = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)];
-    const solo = (text: string) => {
-      const body = structuredClone(t1);
-      if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
-      else body.messages[0]!.content[0]!.text = text;
-      return body;
-    };
-    for (const h of halves) expect(() => run(solo(h))).not.toThrow();
+    const begin = '-----BEGIN ' + 'TEST PRIVATE KEY' + '-----';
+    const end = '-----END ' + 'TEST PRIVATE KEY' + '-----';
+    const payload = 'cGF5bG9hZCBwYXlsb2Fk';
+    const armor = [begin, payload, end].join('\n');
+    const body = structuredClone(t1);
+    const text = 'before\n' + armor + '\nafter';
+    if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
+    else body.messages[0]!.content[0]!.text = text;
+    const { wire } = run(body);
+    const forwarded = (
+      o
+        ? ((wire as { input: FixtureItem[] }).input[1]!.content as FixtureItem[])[0]!.text
+        : (wire as { messages: FixtureMessage[] }).messages[0]!.content[0]!.text
+    )!;
+    expect(forwarded).toBe('before\n' + PLACEHOLDER + '\nafter');
+    expect(forwarded).not.toContain(payload);
+    expect(forwarded).not.toContain('END TEST');
+    expectRedactedWire(wire);
     const split = structuredClone(t1);
-    if (o)
-      split.input[1]!.content = halves.map((text) => ({
-        type: 'input_text',
-        text,
-      }));
-    else
-      split.messages[0]!.content = halves.map((text) => ({
-        type: 'text',
-        text,
-      }));
-    expect(() => run(split)).toThrow();
-    // The same split inside a tool_result content array or a
-    // function_call_output output array is caught identically.
-    const splitResult = structuredClone(t2);
-    if (o)
-      splitResult.input.at(-1)!.output = halves.map((text) => ({
-        type: 'input_text',
-        text,
-      }));
-    else
-      splitResult.messages.at(-1)!.content[0]!.content = halves.map((text) => ({
-        type: 'text',
-        text,
-      }));
-    expect(() => run(splitResult)).toThrow();
+    const halves = ['before\n' + begin + '\npay', 'load\n' + end + '\nafter'];
+    if (o) split.input[1]!.content = halves.map((part) => ({ type: 'input_text', text: part }));
+    else split.messages[0]!.content = halves.map((part) => ({ type: 'text', text: part }));
+    const splitWire = run(split).wire;
+    const splitBlocks = (
+      o
+        ? (splitWire as { input: FixtureItem[] }).input[1]!.content
+        : (splitWire as { messages: FixtureMessage[] }).messages[0]!.content
+    ) as FixtureItem[];
+    expect(splitBlocks.map((b) => b.text)).toEqual(['before\n' + PLACEHOLDER, '\nafter']);
+    const missing = structuredClone(t1);
+    if (o) (missing.input[1]!.content as FixtureItem[])[0]!.text = [begin, payload].join('\n');
+    else missing.messages[0]!.content[0]!.text = [begin, payload].join('\n');
+    expect(() => run(missing)).toThrow(UnapprovedContext);
   });
+}
+
+test('agentic credential scan stays linear for adversarial cap-sized inputs', () => {
+  const cap = WIRE_CAP_BYTES;
+  const repeated = (unit: string) => unit.repeat(Math.ceil(cap / unit.length)).slice(0, cap);
+  const filled = (prefix: string, fill: string) => (prefix + fill.repeat(cap)).slice(0, cap);
+  const keyNearMiss = 'x'.repeat(11);
+  const valueNearMiss = 'y'.repeat(7);
+  const cases: [string, string][] = [['armor begin prefixes', repeated('-----' + 'BEGIN ')]];
+  for (const [label, prefix] of [
+    ['sk', 's' + 'k-'],
+    ['ghp', 'gh' + 'p_'],
+    ['gho', 'gh' + 'o_'],
+    ['ghu', 'gh' + 'u_'],
+    ['ghs', 'gh' + 's_'],
+    ['ghr', 'gh' + 'r_'],
+    ['github_pat', 'github' + '_pat_'],
+    ['AKIA', 'AK' + 'IA'],
+  ] as const)
+    cases.push([label + ' near misses', repeated(prefix + keyNearMiss + ' ')]);
+  const bearer = 'Be' + 'arer ';
+  cases.push(['bearer near misses', repeated(bearer + keyNearMiss + ' ')]);
+  for (const [label, prefix] of [
+    ['password', 'pass' + 'word' + '='],
+    ['api_key', 'api' + '_key' + '='],
+    ['access_token', 'access' + '_token' + '='],
+  ] as const)
+    cases.push([label + ' near misses', repeated(prefix + valueNearMiss + ' ')]);
+  cases.push(['token key-character run', filled('s' + 'k-', 'x')]);
+  cases.push(['bearer key-character run', filled(bearer, 'x')]);
+  cases.push(['api_key space run', filled('api' + '_key' + '=', ' ')]);
+  cases.push(['bearer space run', filled(bearer, ' ')]);
+  for (const [label, input] of cases) {
+    expect(Buffer.byteLength(input, 'utf8')).toBe(cap);
+    const started = performance.now();
+    credentialShaped(input);
+    const elapsed = performance.now() - started;
+    if (elapsed >= 500) throw Error(label + ' scan took ' + elapsed + 'ms');
+  }
+}, 15000);
+
+for (const route of ['responses', 'messages'] as const) {
+  test(
+    route + ' agentic scan decides matches on the NFKC form and redacts the original span',
+    async () => {
+      const o = route === 'responses';
+      const t1 = await turn(route, 1);
+      const fullwidth = 'Ｂｅａｒｅｒ ' + 'ｘ'.repeat(24);
+      const body = structuredClone(t1);
+      if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = 'before ' + fullwidth + ' after';
+      else body.messages[0]!.content[0]!.text = 'before ' + fullwidth + ' after';
+      const { wire } = agenticBody(route, body, ['approved-project']);
+      const forwarded = (
+        o
+          ? ((wire as { input: FixtureItem[] }).input[1]!.content as FixtureItem[])[0]!.text
+          : (wire as { messages: FixtureMessage[] }).messages[0]!.content[0]!.text
+      )!;
+      expect(forwarded).toBe('before ' + PLACEHOLDER + ' after');
+      expectRedactedWire(wire);
+    },
+  );
 }
 
 test('prepare re-measures the wire cap after upstream model substitution', async () => {
@@ -1127,7 +1539,7 @@ for (const route of ['responses', 'messages'] as const) {
   });
 }
 
-test('messages agentic drops replayed thinking before forwarding and keeps the loop paired', async () => {
+test('messages agentic forwards replayed thinking byte-identical and keeps the loop paired', async () => {
   const t4 = await editTurn('messages', 4);
   const replayed = t4.messages[5]!;
   expect(replayed.content.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
@@ -1136,11 +1548,9 @@ test('messages agentic drops replayed thinking before forwarding and keeps the l
     thinking: '',
     signature: fakeThinkingSignature,
   });
+  const replayedBytes = JSON.stringify(replayed.content[0]);
   const { wire } = agenticBody('messages', t4, ['approved-project']);
-  // The opaque signature is not inspected or forwarded, and the upstream is
-  // explicitly kept out of thinking mode so it does not need the replay.
-  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
-  expect(JSON.stringify(wire)).not.toContain(fakeThinkingSignature);
+  expect((wire as { thinking?: unknown }).thinking).toBeUndefined();
   const messages = messagesOf(wire);
   expect(messages.map((m) => m.role)).toEqual([
     'user',
@@ -1151,26 +1561,41 @@ test('messages agentic drops replayed thinking before forwarding and keeps the l
     'assistant',
     'user',
   ]);
-  for (const msg of messages)
-    for (const b of msg.content)
-      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+  expect(JSON.stringify(messages[5]!.content[0])).toBe(replayedBytes);
+  expect(JSON.stringify(wire)).toContain(fakeThinkingSignature);
   // Both edit calls survive in order, still paired to their results by id.
   const calls = messages[5]!.content;
-  expect(calls.map((b) => b.type)).toEqual(['tool_use', 'tool_use']);
+  expect(calls.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
   const results = messages[6]!.content;
   expect(results.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
-  expect(results.map((b) => b.tool_use_id)).toEqual(calls.map((b) => b.id));
+  expect(results.map((b) => b.tool_use_id)).toEqual(calls.slice(1).map((b) => b.id));
 });
 
-test('messages agentic drops replayed redacted thinking before forwarding', async () => {
+test('messages agentic forwards replayed redacted thinking byte-identical', async () => {
   const body = structuredClone(await editTurn('messages', 4));
   body.messages[5]!.content[0] = { type: 'redacted_thinking', data: fakeRedactedData };
+  const replayedBytes = JSON.stringify(body.messages[5]!.content[0]);
   const { wire } = agenticBody('messages', body, ['approved-project']);
-  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
-  expect(JSON.stringify(wire)).not.toContain(fakeRedactedData);
-  for (const msg of messagesOf(wire))
-    for (const b of msg.content)
-      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+  expect((wire as { thinking?: unknown }).thinking).toBeUndefined();
+  expect(JSON.stringify(messagesOf(wire)[5]!.content[0])).toBe(replayedBytes);
+  expect(JSON.stringify(wire)).toContain(fakeRedactedData);
+});
+
+test('messages agentic refuses secret-shaped opaque replay bytes before reservation', async () => {
+  const t4 = await editTurn('messages', 4);
+  const opaque = 'sk-' + 's'.repeat(20);
+  const signed = structuredClone(t4);
+  signed.messages[5]!.content[0]!.signature = opaque;
+  expect(() => agenticBody('messages', signed, ['approved-project'])).toThrow(UnapprovedContext);
+  const redacted = structuredClone(t4);
+  redacted.messages[5]!.content[0] = { type: 'redacted_thinking', data: opaque };
+  expect(() => agenticBody('messages', redacted, ['approved-project'])).toThrow(UnapprovedContext);
+});
+
+test('messages agentic refuses credential-shaped thinking text before reservation', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  body.messages[5]!.content[0]!.thinking = 'plan ' + 'Bearer ' + 'x'.repeat(24);
+  expect(() => agenticBody('messages', body, ['approved-project'])).toThrow(UnapprovedContext);
 });
 
 test('messages agentic thinking blocks fail closed outside the shape Pi replays', async () => {
@@ -1221,34 +1646,60 @@ test('messages agentic thinking blocks fail closed outside the shape Pi replays'
   expect(() => run(unknown)).toThrow();
 });
 
-test('messages agentic refuses a thinking-only assistant message after the drop', async () => {
-  const body = structuredClone(await editTurn('messages', 1));
-  body.messages.push(
-    {
-      role: 'assistant',
-      content: [{ type: 'thinking', thinking: '', signature: fakeThinkingSignature }],
-    },
-    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
-  );
-  let error: unknown;
-  try {
-    agenticBody('messages', body, ['approved-project']);
-  } catch (e) {
-    error = e;
+test('messages agentic admits replayed thinking only first and ahead of tool use', async () => {
+  const t1 = await editTurn('messages', 1);
+  const t4 = await editTurn('messages', 4);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  const thinking = { type: 'thinking', thinking: '', signature: fakeThinkingSignature };
+  const redacted = { type: 'redacted_thinking', data: fakeRedactedData };
+  const expectShapeRefusal = (body: unknown) => {
+    let error: unknown;
+    try {
+      run(body);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
+  };
+  // A thinking-only assistant turn has no tool_use for the replayed block to
+  // precede, even though the surrounding conversation otherwise alternates.
+  for (const block of [thinking, redacted]) {
+    const alone = structuredClone(t1);
+    alone.messages.push(
+      { role: 'assistant', content: [block] },
+      { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+    );
+    expectShapeRefusal(alone);
   }
-  // Empty assistant content cannot go upstream, and removing the message
-  // would break strict user/assistant alternation. This is a shape refusal
-  // (422), never a confidentiality refusal (403).
-  expect(error).toBeDefined();
-  expect(error).not.toBeInstanceOf(UnapprovedContext);
+  // Moving the block behind ordinary assistant text is outside the replayed
+  // shape even when the tool calls and results remain paired.
+  const behindText = structuredClone(t4);
+  const content = behindText.messages[5]!.content;
+  content.splice(0, 1, { type: 'text', text: 'working' }, content[0]!);
+  expectShapeRefusal(behindText);
+  const redactedBehindText = structuredClone(t4);
+  redactedBehindText.messages[5]!.content[0] = redacted;
+  const moved = redactedBehindText.messages[5]!.content;
+  moved.splice(0, 1, { type: 'text', text: 'working' }, moved[0]!);
+  expectShapeRefusal(redactedBehindText);
+  // Text inside or after the tool-call run is outside the replay shape even
+  // when the block itself remains first.
+  const interleaved = structuredClone(t4);
+  interleaved.messages[5]!.content.splice(1, 0, { type: 'text', text: 'working' });
+  expectShapeRefusal(interleaved);
+  const trailing = structuredClone(t4);
+  trailing.messages[5]!.content.push({ type: 'text', text: 'working' });
+  expectShapeRefusal(trailing);
+  expect(() => run(t4)).not.toThrow();
 });
 
-test('messages agentic keeps its confidentiality refusals across the thinking edit loop', async () => {
+test('messages agentic redacts credentials across the thinking edit loop', async () => {
   const t4 = await editTurn('messages', 4);
   const secret = structuredClone(t4);
   secret.messages.at(-1)!.content[0]!.content =
     'Successfully replaced\n' + 'Bearer ' + 'x'.repeat(24);
-  expect(() => agenticBody('messages', secret, ['approved-project'])).toThrow(UnapprovedContext);
+  expectRedactedWire(agenticBody('messages', secret, ['approved-project']).wire);
   expect(() => agenticBody('messages', t4, ['other-project'])).toThrow(UnapprovedContext);
 });
 
@@ -1365,21 +1816,19 @@ test('responses agentic reasoning items fail closed outside the shape Pi replays
   }
 });
 
-test('responses agentic keeps its confidentiality refusals across the edit loop', async () => {
+test('responses agentic redacts credentials across the edit loop', async () => {
   const t4 = await editTurn('responses', 4);
   const run = (raw: unknown, projects = ['approved-project']) =>
     agenticBody('responses', raw, projects);
-  // A secret in the edit's tool result is still a 403-class refusal.
   const secret = structuredClone(t4);
   secret.input.at(-1)!.output = 'Successfully replaced\n' + 'Bearer ' + 'x'.repeat(24);
-  expect(() => run(secret)).toThrow(UnapprovedContext);
-  // So is a secret in the edit arguments, and an unapproved project.
+  expectRedactedWire(run(secret).wire);
   const args = structuredClone(t4);
   args.input.filter((i) => i.type === 'function_call').at(-1)!.arguments = JSON.stringify({
     path: 'production.md',
     edits: [{ oldText: 'a', newText: 'api_key=' + 'y'.repeat(20) }],
   });
-  expect(() => run(args)).toThrow(UnapprovedContext);
+  expectRedactedWire(run(args).wire);
   expect(() => run(t4, ['other-project'])).toThrow(UnapprovedContext);
   // Reasoning text is never forwarded, so text in it cannot reach upstream.
   const summary = structuredClone(t4);

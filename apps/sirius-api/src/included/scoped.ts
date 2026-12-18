@@ -36,11 +36,12 @@ const anthropic = z.strictObject({
 });
 
 const SECRET =
-  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+  /\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
 
-// Policy refusals (wrong project, secret-shaped material) stay 403; every
-// other agenticBody failure is a shape the upstream would 400 and maps to
-// 422 so the caller can tell "not yours to send" from "cannot be served".
+// Policy refusals (wrong project, non-agentic secret-shaped material, or an
+// unredactable or oversize agentic wire) stay 403; every other agenticBody
+// failure is a shape the upstream would 400 and maps to 422 so the caller can
+// tell "not yours to send" from "cannot be served".
 export class UnapprovedContext extends Error {
   constructor() {
     super('unapproved context');
@@ -52,7 +53,7 @@ export class UnapprovedContext extends Error {
 export function scopedBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
   const body = route === 'responses' ? openai.parse(raw) : anthropic.parse(raw);
   const text = ('input' in body ? body.input[1] : body.messages[0]).content[0].text;
-  if (!projects.includes(body.project) || SECRET.test(text)) throw new UnapprovedContext();
+  if (!projects.includes(body.project) || credentialShaped(text)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Return the requested result as text. No tool access. Never claim to have executed tests or edited files.';
   const { project, ...wire } = body;
@@ -224,25 +225,54 @@ function validSchema(node: unknown, depth = 0, root: unknown = node): boolean {
   return true;
 }
 const token = '[A-Za-z0-9_-]';
+// These fields are opaque upstream echo values rather than redactable message
+// content. Scan them inside the grammar so a credential-shaped value that
+// also violates the grammar is still a policy refusal, not a shape refusal.
+// An oversize value is already a shape refusal; enforcing that ceiling before
+// scanning keeps the ceiling a real bound on validation work.
+function refuseCredentialShaped(limit: number) {
+  return (value: string) => {
+    if (value.length > limit) return;
+    if (credentialShaped(value)) throw new UnapprovedContext();
+  };
+}
 // Anthropic documents custom tool names as 1-128 characters of letters,
 // digits, underscores and hyphens (SDK tool documentation).
-const anthropicToolName = z.string().regex(new RegExp('^' + token + '{1,128}$'));
+const anthropicToolName = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,128}$'))
+  .superRefine(refuseCredentialShaped(128));
 // pi-ai normalizes tool ids to this grammar and cites Anthropic's documented
 // 64-character maximum; both bounds come from that cited requirement.
-const anthropicId = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+const anthropicId = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,64}$'))
+  .superRefine(refuseCredentialShaped(64));
 // Chosen fail-closed assumption (unconfirmed upstream): the OpenAI Responses
 // SDK publishes no charset or length bound for function tool names or for
 // opaque call ids, so the 64-character id ceiling and token charset apply to
 // both.
-const openaiToken = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+const openaiToken = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,64}$'))
+  .superRefine(refuseCredentialShaped(64));
 // pi-ai drops replayed item ids that do not match the item kind -
 // function_call ids are fc_* and message ids msg_* - so the prefixes are
 // confirmed by the client; the 64-character total ceiling stays an assumption.
-const openaiCallItemId = z.string().regex(new RegExp('^fc_' + token + '{1,61}$'));
-const openaiMessageItemId = z.string().regex(new RegExp('^msg_' + token + '{1,61}$'));
+const openaiCallItemId = z
+  .string()
+  .regex(new RegExp('^fc_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped(64));
+const openaiMessageItemId = z
+  .string()
+  .regex(new RegExp('^msg_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped(64));
 // Reasoning item ids are rs_* in deployed-client traffic; the same 64-character
 // ceiling applies.
-const openaiReasoningItemId = z.string().regex(new RegExp('^rs_' + token + '{1,61}$'));
+const openaiReasoningItemId = z
+  .string()
+  .regex(new RegExp('^rs_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped(64));
 // The OpenAI upstream returns a reasoning output item even when Pi's thinking
 // level is off, and Pi replays that item verbatim (store false, so it is
 // stateless) ahead of the assistant output it preceded. Only that replayed
@@ -263,27 +293,116 @@ const reasoningItem = z.strictObject({
   content: z.array(reasoningPart('reasoning_text')).max(32).optional(),
   encrypted_content: z.string().min(1).max(MAX_ENCRYPTED_REASONING).optional(),
 });
+// JSON.parse silently collapses repeated object keys, so a first copy of a
+// key can hide underneath a later safe copy in the decoded scan. The input is
+// already known to be valid JSON here; this walker only tracks decoded object
+// keys, including unicode-escaped spellings. Nesting beyond the redaction
+// depth cap is left to the redactor, which already fails closed there.
+function duplicateJsonKeys(source: string): boolean {
+  let index = 0;
+  const at = () => source[index] ?? '';
+  const whitespace = () => {
+    while (at() === ' ' || at() === '\t' || at() === '\n' || at() === '\r') index++;
+  };
+  const stringEnd = (start: number) => {
+    let end = start + 1;
+    while (end < source.length) {
+      const ch = source[end];
+      if (ch === '\\') end += 2;
+      else if (ch === '"') return end + 1;
+      else end++;
+    }
+    return end;
+  };
+  const scanValue = (depth: number): boolean => {
+    if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) return false;
+    whitespace();
+    if (at() === '"') {
+      index = stringEnd(index);
+      return false;
+    }
+    if (at() === '{') {
+      index++;
+      whitespace();
+      const keys = new Set<string>();
+      let duplicate = false;
+      if (at() === '}') {
+        index++;
+        return false;
+      }
+      for (;;) {
+        whitespace();
+        const end = stringEnd(index);
+        const key = JSON.parse(source.slice(index, end)) as string;
+        if (keys.has(key)) duplicate = true;
+        else keys.add(key);
+        index = end;
+        whitespace();
+        index++;
+        if (scanValue(depth + 1)) duplicate = true;
+        whitespace();
+        if (at() === '}') {
+          index++;
+          break;
+        }
+        index++;
+      }
+      return duplicate;
+    }
+    if (at() === '[') {
+      index++;
+      whitespace();
+      let duplicate = false;
+      if (at() === ']') {
+        index++;
+        return false;
+      }
+      for (;;) {
+        if (scanValue(depth + 1)) duplicate = true;
+        whitespace();
+        if (at() === ']') {
+          index++;
+          break;
+        }
+        index++;
+      }
+      return duplicate;
+    }
+    while (index < source.length && at() !== ',' && at() !== ']' && at() !== '}') index++;
+    return false;
+  };
+  return scanValue(0);
+}
 // Pi replays arguments as JSON.stringify of the parsed tool input, so a
 // replayed call always carries a non-empty JSON object; an empty string,
 // a scalar or an array never appears in captured Pi traffic and is refused
 // rather than guessed at. The length bound is applied before parsing so a
 // pathological string never reaches JSON.parse.
+const MAX_FUNCTION_ARGUMENTS = 96000;
 const jsonArguments = z
   .string()
-  .max(96000)
+  .max(MAX_FUNCTION_ARGUMENTS)
   .refine((value) => {
+    if (value.length > MAX_FUNCTION_ARGUMENTS) return false;
     try {
       const parsed: unknown = JSON.parse(value);
-      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+      return (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        !duplicateJsonKeys(value)
+      );
     } catch {
       return false;
     }
   }, 'arguments must be a JSON object');
 // Anthropic can return a thinking block even when the request never enabled
 // thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
-// Only that replayed shape is admitted. The opaque signature/data is bounded
-// only to limit parsing work: it is dropped before scanning or forwarding, so
-// base64-looking content cannot false-positive the secret scan.
+// Only that replayed shape is admitted. The thinking text, signature and
+// redacted data are bounded to limit parsing work and scan-checked without
+// mutation: changing signed text breaks replay verification, and the opaque
+// values cannot be redacted without corrupting them. A credential-shaped
+// match is therefore a policy refusal; a clean block is forwarded untouched.
 const MAX_THINKING_OPAQUE = 131072;
 const thinkingBlock = z.strictObject({
   type: z.literal('thinking'),
@@ -391,6 +510,19 @@ const anthropicAgentic = z
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
+      if (msg.role === 'assistant') {
+        // Anthropic replays a signed thinking prefix only immediately ahead
+        // of the tool calls whose reasoning it signed. A thinking block in
+        // any other position is not a shape Pi can prove it replayed.
+        const toolUseRun =
+          msg.content.length > 1 && msg.content.slice(1).every((b) => b.type === 'tool_use');
+        for (const [position, b] of msg.content.entries())
+          if (
+            (b.type === 'thinking' || b.type === 'redacted_thinking') &&
+            (position !== 0 || !toolUseRun)
+          )
+            ctx.addIssue({ code: 'custom', message: 'thinking placement' });
+      }
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
@@ -610,14 +742,296 @@ const openaiAgentic = z
 // key. The bound caps how deeply containers are descended; beyond it the scan
 // fails closed instead of trusting pathological nesting.
 const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
-function leaked(value: unknown, depth = 0): boolean {
-  if (typeof value === 'string') return SECRET.test(value);
+const REDACTED_CREDENTIAL = '[REDACTED:credential]';
+const secretGlobal = () => new RegExp(SECRET.source, 'gi');
+type Span = { start: number; end: number };
+type Redaction = {
+  count: number;
+  opaque: WeakSet<object>;
+  calls: WeakSet<object>;
+};
+type TextSlot = {
+  read: () => string;
+  write: (text: string) => void;
+};
+function mergeSpans(spans: Span[]) {
+  const ordered = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Span[] = [];
+  for (const span of ordered) {
+    const last = merged.at(-1);
+    if (last && span.start < last.end) last.end = Math.max(last.end, span.end);
+    else merged.push({ ...span });
+  }
+  return merged;
+}
+// A BEGIN marker redacts the complete armor transport object, not merely the
+// marker line: leaving the payload or END line behind would still replay the
+// credential material the marker announced. A missing or mismatched END line
+// is unredactable and therefore a policy refusal. Detection scans each line
+// once instead of asking a regex alternation to backtrack across every partial
+// BEGIN prefix.
+function scanArmorSpans(text: string) {
+  const folded = text.toLowerCase();
+  const positions = folded.length === text.length;
+  const spans: Span[] = [];
+  const beginMarker = '-----begin ';
+  const privateKey = 'private key';
+  const privateKeyEnd = privateKey + '-----';
+  let position = 0;
+  while (position < folded.length) {
+    const newline = folded.indexOf('\n', position);
+    const lineEnd = newline === -1 ? folded.length : newline;
+    const line = folded.slice(position, lineEnd);
+    const begin = line.indexOf(beginMarker);
+    if (begin === -1 || line.indexOf(privateKey, begin + beginMarker.length) === -1) {
+      if (newline === -1) break;
+      position = newline + 1;
+      continue;
+    }
+    // Lowercasing a small number of unicode codepoints expands them. When that
+    // happens positions no longer map to the scan form, so armor-shaped input
+    // fails closed rather than redacting approximate offsets.
+    if (!positions || newline === -1) throw new UnapprovedContext();
+    const close = line.indexOf(privateKeyEnd, begin + beginMarker.length);
+    const carriage = line.indexOf('\r', begin);
+    const limit = carriage === -1 ? line.length : carriage;
+    if (close === -1 || close + privateKeyEnd.length > limit) throw new UnapprovedContext();
+    const label = line.slice(begin + beginMarker.length, close + privateKey.length);
+    const wanted = '-----end ' + label + '-----';
+    const endStart = folded.indexOf(wanted, newline + 1);
+    if (endStart === -1) throw new UnapprovedContext();
+    const end = endStart + wanted.length;
+    spans.push({ start: position + begin, end });
+    position = end;
+  }
+  return spans;
+}
+function scanFormSpans(text: string) {
+  const spans = scanArmorSpans(text);
+  const scan = secretGlobal();
+  for (;;) {
+    const match = scan.exec(text);
+    if (!match) break;
+    if (match[0].length === 0) {
+      scan.lastIndex++;
+      continue;
+    }
+    spans.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return mergeSpans(spans);
+}
+// NFKC is a scan form, never the forwarded form. When normalization preserves
+// a one-to-one UTF-16 unit provenance map, matches are mapped back and the
+// original span is replaced; when canonical reordering makes that provenance
+// ambiguous, a normalized match fails closed instead of being approximated.
+function normalizedScanForm(text: string) {
+  const normalized = text.normalize('NFKC');
+  const source: [number, number][] = [];
+  let pieces = '';
+  for (let index = 0; index < text.length;) {
+    const glyph = String.fromCodePoint(text.codePointAt(index)!);
+    const width = glyph.length;
+    const part = glyph.normalize('NFKC');
+    pieces += part;
+    for (let i = 0; i < part.length; i++) source.push([index, index + width]);
+    index += width;
+  }
+  return { text: normalized, source: pieces === normalized ? source : undefined };
+}
+function scanSecretSpans(value: string): Span[] {
+  const form = normalizedScanForm(value);
+  const spans = scanFormSpans(form.text);
+  if (!form.source) {
+    if (spans.length && form.text !== value) throw new UnapprovedContext();
+    return spans;
+  }
+  if (form.text === value) return spans;
+  const mapped = spans.map(({ start, end }) => {
+    const first = form.source![start];
+    const last = form.source![end - 1];
+    if (!first || !last) throw new UnapprovedContext();
+    return { start: first[0], end: last[1] };
+  });
+  return mergeSpans(mapped);
+}
+export function credentialShaped(value: string) {
+  try {
+    return scanSecretSpans(value).length > 0;
+  } catch {
+    return true;
+  }
+}
+function replaceSpans(value: string, spans: Span[]) {
+  let text = '';
+  let cursor = 0;
+  for (const span of spans) {
+    text += value.slice(cursor, span.start) + REDACTED_CREDENTIAL;
+    cursor = span.end;
+  }
+  return text + value.slice(cursor);
+}
+function redactString(value: string, state: Redaction) {
+  const spans = scanSecretSpans(value);
+  state.count += spans.length;
+  return spans.length ? replaceSpans(value, spans) : value;
+}
+function defineKey(target: Record<string, unknown>, key: string, value: unknown) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+function objectTextSlot(target: { text: string }): TextSlot {
+  return {
+    read: () => target.text,
+    write: (text) => {
+      target.text = text;
+    },
+  };
+}
+function redactJoinedRun(slots: TextSlot[], state: Redaction) {
+  if (slots.length === 0) return;
+  const original = slots.map((slot) => slot.read());
+  const joined = original.join('');
+  const matches = scanSecretSpans(joined);
+  if (matches.length === 0) return;
+  state.count += matches.length;
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let offset = 0;
+  for (const text of original) {
+    starts.push(offset);
+    offset += text.length;
+    ends.push(offset);
+  }
+  const lowerBound = (values: number[], target: number) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (values[middle]! < target) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  const upperBound = (values: number[], target: number) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (values[middle]! <= target) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  type JoinedSpan = Span & { hit: number[] };
+  const spans: JoinedSpan[] = [];
+  for (const { start, end } of matches) {
+    const first = upperBound(ends, start);
+    const last = lowerBound(starts, end) - 1;
+    const hit: number[] = [];
+    for (let index = first; index <= last; index++) hit.push(index);
+    if (hit.length === 0) throw new UnapprovedContext();
+    spans.push({ start, end, hit });
+  }
+  // Matches arrive sorted and non-overlapping, so their slot intervals can be
+  // unioned in one pass. A span chain is exact only when all of its matches
+  // land in one slot or one match crosses exactly two slots; the wholesale
+  // fallback below is unchanged.
+  const groups: { spans: JoinedSpan[]; hit: number[]; last: number }[] = [];
+  for (const span of spans) {
+    const first = span.hit[0]!;
+    const last = span.hit.at(-1)!;
+    const group = groups.at(-1);
+    if (!group || first > group.last) {
+      groups.push({ spans: [span], hit: [...span.hit], last });
+      continue;
+    }
+    group.spans.push(span);
+    group.last = Math.max(group.last, last);
+    for (const hit of span.hit) if (hit > group.hit.at(-1)!) group.hit.push(hit);
+  }
+  for (const group of groups) {
+    const hit = group.hit;
+    let exact = false;
+    if (hit.length === 1) {
+      const only = hit[0]!;
+      const base = starts[only]!;
+      const relative = group.spans.map(({ start, end }) => ({
+        start: start - base,
+        end: end - base,
+      }));
+      slots[only]!.write(replaceSpans(original[only]!, mergeSpans(relative)));
+      exact = true;
+    } else if (group.spans.length === 1 && hit.length === 2) {
+      const { start, end } = group.spans[0]!;
+      const first = hit[0]!;
+      const second = hit[1]!;
+      const prefix = original[first]!.slice(0, start - starts[first]!);
+      const suffix = original[second]!.slice(end - starts[second]!);
+      for (const candidate of [
+        [prefix + REDACTED_CREDENTIAL, suffix],
+        [prefix, REDACTED_CREDENTIAL + suffix],
+      ])
+        if (candidate.every((text) => text.length > 0 && text.trim().length > 0)) {
+          slots[first]!.write(candidate[0]!);
+          slots[second]!.write(candidate[1]!);
+          exact = true;
+          break;
+        }
+    }
+    // Repartitioning a longer or multiply matched span can empty a block the
+    // grammar forbids or move unrelated text across cache-visible boundaries.
+    // Wholesale replacement of only the affected slots is the bounded
+    // fallback; it can over-redact context but can never leave part of the
+    // match on the wire.
+    if (!exact) for (const i of hit) slots[i]!.write(REDACTED_CREDENTIAL);
+  }
+}
+function redactValue(value: unknown, state: Redaction, depth = 0): unknown {
+  if (typeof value === 'string') return redactString(value, state);
   if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
-  if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1));
-  if (value !== null && typeof value === 'object')
-    // Keys are strings, so the container bound does not apply to them.
-    return Object.entries(value).some(([k, v]) => leaked(k) || leaked(v, depth + 1));
-  return false;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    let index = 0;
+    while (index < value.length) {
+      if (typeof value[index] !== 'string') {
+        out.push(redactValue(value[index], state, depth + 1));
+        index++;
+        continue;
+      }
+      let end = index + 1;
+      while (end < value.length && typeof value[end] === 'string') end++;
+      if (end === index + 1) out.push(redactString(value[index] as string, state));
+      else {
+        const boxes = value.slice(index, end).map((text) => ({ text: text as string }));
+        redactJoinedRun(boxes.map(objectTextSlot), state);
+        out.push(...boxes.map((box) => redactString(box.text, state)));
+      }
+      index = end;
+    }
+    return out;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  const opaqueBlock = state.opaque.has(value);
+  const functionCall = state.calls.has(value);
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const redactedKey = redactString(key, state);
+    if (Object.hasOwn(out, redactedKey)) throw new UnapprovedContext();
+    let next: unknown;
+    if (opaqueBlock && (key === 'thinking' || key === 'signature' || key === 'data')) next = child;
+    else if (functionCall && key === 'arguments' && typeof child === 'string') {
+      const before = state.count;
+      const decoded: unknown = JSON.parse(child);
+      const redacted = redactValue(decoded, state);
+      next = state.count === before ? child : JSON.stringify(redacted);
+    } else next = redactValue(child, state, depth + 1);
+    defineKey(out, redactedKey, next);
+  }
+  return out;
 }
 // The cap bounds what actually travels on the agentic wire: UTF-8 bytes, not
 // UTF-16 code units. prepare() re-checks it after the upstream model id
@@ -628,36 +1042,37 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   if (!projects.includes(body.project)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
-  const { project, ...wire } = body;
+  const { project, ...parsedWire } = body;
+  let wire = parsedWire;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
-  else {
-    wire.system[0].text = system;
-    // Pi can replay thinking or redacted_thinking even though the agentic
-    // body never enables thinking (see thinkingBlock). Neither opaque value
-    // is scanned or forwarded. Admission has already enforced user boundaries
-    // and strict alternation, so removing an assistant message emptied by
-    // this drop would always leave adjacent user messages; no valid
-    // drop-the-message case exists. Refuse that shape instead of forwarding
-    // empty assistant content or deleting user context.
-    if (
-      wire.messages.some((msg) =>
-        msg.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
-      )
-    ) {
-      let emptied = false;
-      wire.messages = wire.messages.map((msg) => {
-        const content = msg.content.filter(
-          (b) => b.type !== 'thinking' && b.type !== 'redacted_thinking',
-        );
-        if (content.length === 0) emptied = true;
-        return { ...msg, content };
-      });
-      if (emptied) throw Error('thinking-only assistant message');
+  else wire.system[0].text = system;
+  const refuseCredential = (value: string | undefined) => {
+    if (value !== undefined && scanSecretSpans(value).length) throw new UnapprovedContext();
+  };
+  if ('input' in wire) {
+    for (const tool of wire.tools ?? []) refuseCredential(tool.name);
+    for (const item of wire.input) {
+      if (!('type' in item)) continue;
+      if (item.type === 'function_call') {
+        refuseCredential(item.id);
+        refuseCredential(item.call_id);
+        refuseCredential(item.name);
+      } else if (item.type === 'function_call_output') refuseCredential(item.call_id);
+      else if (item.type === 'message' || item.type === 'reasoning') refuseCredential(item.id);
     }
-    // prepare() passes this field through on the messages wire. Since the
-    // replay is dropped, the upstream must not require thinking state from
-    // the prior turn or emit another thinking block for the next one.
-    Object.assign(wire, { thinking: { type: 'disabled' } });
+  } else {
+    for (const tool of wire.tools ?? []) refuseCredential(tool.name);
+    for (const msg of wire.messages)
+      for (const b of msg.content) {
+        if (b.type === 'tool_use') {
+          refuseCredential(b.id);
+          refuseCredential(b.name);
+        } else if (b.type === 'tool_result') refuseCredential(b.tool_use_id);
+        else if (b.type === 'thinking') {
+          refuseCredential(b.thinking);
+          refuseCredential(b.signature);
+        } else if (b.type === 'redacted_thinking') refuseCredential(b.data);
+      }
   }
   // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
   // upstream pairs replayed function_call and message item ids with the
@@ -673,48 +1088,69 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
         delete copy.id;
         return copy;
       });
+  // IncludedService reaches this preparation only for client.agentic === true;
+  // non-agentic scoped seats keep scopedBody's refuse-on-match path. The live
+  // kit carries no separate redaction knob, so redaction is fixed here.
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
-  // of the raw text, so the decoded argument values are scanned too. The
-  // schema already guarantees these parse as objects. A credential can also
-  // be split across adjacent text blocks of one message or tool_result, so
-  // each maximal run of consecutive text blocks is scanned as a single
-  // string too — the per-string scan in leaked() alone would miss it.
-  const decoded: unknown[] = [];
-  const joined: string[] = [];
+  // of the raw text, so function_call arguments are redacted after decoding
+  // and then re-serialized. Textual sibling blocks and consecutive strings
+  // inside an array are scanned as joined runs before each element is scanned
+  // independently, so neither a split match nor a complete match hidden by the
+  // joined boundaries can slip through.
+  const redaction: Redaction = { count: 0, opaque: new WeakSet(), calls: new WeakSet() };
+  if ('input' in wire) {
+    for (const item of wire.input)
+      if ('type' in item && item.type === 'function_call') redaction.calls.add(item);
+  } else {
+    for (const msg of wire.messages)
+      for (const b of msg.content)
+        if (b.type === 'thinking' || b.type === 'redacted_thinking') redaction.opaque.add(b);
+  }
+  const runs: TextSlot[][] = [];
   if ('input' in wire)
     for (const item of wire.input) {
-      if ('type' in item && item.type === 'function_call') decoded.push(JSON.parse(item.arguments));
       if (!('type' in item) && Array.isArray(item.content))
-        joined.push(item.content.map((b) => b.text).join(''));
+        runs.push(item.content.map(objectTextSlot));
       else if ('type' in item && item.type === 'message')
-        joined.push(item.content.map((b) => b.text).join(''));
+        runs.push(item.content.map(objectTextSlot));
       else if ('type' in item && item.type === 'function_call_output' && Array.isArray(item.output))
-        joined.push(item.output.map((b) => b.text).join(''));
+        runs.push(item.output.map(objectTextSlot));
     }
   else
     for (const msg of wire.messages) {
-      let run = '';
+      let run: TextSlot[] = [];
+      const flush = () => {
+        if (run.length) runs.push(run);
+        run = [];
+      };
       for (const b of msg.content) {
         if (b.type === 'text') {
-          run += b.text;
+          run.push(objectTextSlot(b));
           continue;
         }
-        if (run) {
-          joined.push(run);
-          run = '';
+        if (b.type === 'tool_result') {
+          if (typeof b.content === 'string')
+            run.push({
+              read: () => b.content as string,
+              write: (text) => {
+                b.content = text;
+              },
+            });
+          else for (const part of b.content) run.push(objectTextSlot(part));
+          continue;
         }
-        if (b.type === 'tool_result' && Array.isArray(b.content))
-          joined.push(b.content.map((c) => c.text).join(''));
+        flush();
       }
-      if (run) joined.push(run);
+      flush();
     }
-  if (
-    Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES ||
-    leaked(wire) ||
-    decoded.some((v) => leaked(v)) ||
-    joined.some((v) => SECRET.test(v))
-  )
-    throw new UnapprovedContext();
+  for (const run of runs) redactJoinedRun(run, redaction);
+  wire = redactValue(wire, redaction) as typeof wire;
+  if (route === 'responses') openaiAgentic.parse({ ...wire, project });
+  else anthropicAgentic.parse({ ...wire, project });
+  const serialized = JSON.stringify(wire);
+  if (scanSecretSpans(serialized).length) throw new UnapprovedContext();
+  if (Buffer.byteLength(serialized, 'utf8') > WIRE_CAP_BYTES) throw new UnapprovedContext();
+  if (redaction.count) console.error('agentic redacted ' + redaction.count + ' matches');
   return { project, wire };
 }
 

@@ -13,6 +13,9 @@ import { createHash } from 'node:crypto';
 
 const hash = (v: string) => createHash('sha256').update(v).digest('hex');
 const REVIEW = { messages: 'anthropic-review', responses: 'openai-review' } as const;
+const SECRET_SCAN =
+  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+const REDACTED_CREDENTIAL = '[REDACTED:credential]';
 
 export async function agenticRoundTrip(pkg: string, parent: string) {
   const dir = mkdtempSync(parent + '/agentic-');
@@ -23,12 +26,14 @@ export async function agenticRoundTrip(pkg: string, parent: string) {
     SIRIUS_LOG_LEVEL: 'silent',
     OFFLINE_FIXTURE: 'yes',
   };
+  const wireLog = dir + '/upstream-wires.jsonl';
   const db = {
     LLAMACTL_PROVIDERS_FILE: dir + '/inventory',
     SIRIUS_INCLUDED_POLICY: dir + '/policy',
     SIRIUS_INCLUDED_DB: dir + '/db',
     SIRIUS_INCLUDED_O: crypto.randomUUID(),
     SIRIUS_INCLUDED_A: crypto.randomUUID(),
+    OFFLINE_WIRE_LOG: wireLog,
   };
   async function admin(args: string[], input: unknown = null) {
     const child = Bun.spawn(
@@ -204,6 +209,14 @@ export async function agenticRoundTrip(pkg: string, parent: string) {
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
+    const wires = async () => {
+      try {
+        const text = (await Bun.file(wireLog).text()).trim();
+        return text ? text.split('\n') : [];
+      } catch {
+        return [];
+      }
+    };
     for (const [route, kind, pool, marker] of [
       ['messages', 'anthropic', 'review-b', 'tool_use'],
       ['responses', 'openai', 'review-a', 'function_call'],
@@ -227,17 +240,25 @@ export async function agenticRoundTrip(pkg: string, parent: string) {
         if (item.type === 'function_call_output') item.output = secretShaped;
         else if (Array.isArray(item.content))
           for (const b of item.content) if (b.type === 'tool_result') b.content = secretShaped;
-      const refused = await post(route, token, leak);
-      await refused.body?.cancel();
-      if (refused.status !== 403) throw Error('agentic ' + route + ' secret tool result admitted');
+      const wireCount = (await wires()).length;
+      const redacted = await post(route, token, leak);
+      const text = await redacted.text();
+      if (redacted.status !== 200 || !text.includes('APPROVED'))
+        throw Error('agentic ' + route + ' redacted tool result failed');
+      const upstream = await wires();
+      if (upstream.length !== wireCount + 1)
+        throw Error('agentic ' + route + ' redacted tool result did not reach upstream once');
+      const wire = upstream.at(-1) ?? '';
+      if (!wire.includes(REDACTED_CREDENTIAL) || SECRET_SCAN.test(wire))
+        throw Error('agentic ' + route + ' upstream wire carries a secret-shaped string');
       const history = await admin(['history', pool]);
       const intents = history.filter((e: any) => e.action === 'intent').length;
       const settled = history.filter((e: any) => e.action === 'settled').length;
       const report = await admin(['audit', pool]);
-      if (intents !== 3 || settled !== 3 || report.openAttempts !== 0)
+      if (intents !== 4 || settled !== 4 || report.openAttempts !== 0)
         throw Error(`agentic ${route}: ${intents} intents, ${settled} settlements`);
       lines.push(
-        `PASS agentic ${kind} round trip: 3 turns reserved and settled (spent ${report.spentNanos}), resend 409, secret tool result 403, 0 open attempts`,
+        `PASS agentic ${kind} round trip: 4 turns reserved and settled (spent ${report.spentNanos}), resend 409, secret tool result redacted, 0 open attempts`,
       );
     }
   } finally {

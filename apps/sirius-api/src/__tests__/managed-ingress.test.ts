@@ -25,6 +25,10 @@ import { Ledger } from '@sirius/policy/credits/ledger';
 import { loadIncluded, digest } from '../included/config';
 import { IncludedService } from '../included/service';
 
+const SECRET_SCAN =
+  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+const REDACTED_CREDENTIAL = '[REDACTED:credential]';
+
 // audit() returns a union with an unregistered variant; the pools below are
 // registered by construction, so narrow once here instead of at each site.
 const auditOf = (db: Ledger, pool: string) => {
@@ -607,12 +611,13 @@ test('project-source agentic seats settle a streamed tool loop; plain seats stay
   }
 });
 
-test('a secret-shaped tool result is refused at ingress before any reservation', async () => {
+test('agentic secret-shaped tool results are redacted before upstream transport', async () => {
   const app = await createE2eApp();
   const dir = mkdtempSync(tmpdir() + '/sirius-');
   const old = { ...process.env };
   const agentA = crypto.randomUUID(),
-    agentO = crypto.randomUUID();
+    agentO = crypto.randomUUID(),
+    plain = crypto.randomUUID();
   const path = dir + '/inventory.yaml';
   const vector = readFileSync(
     resolve(import.meta.dir, '../../../../docs/contracts/managed-inference/v1/disabled.yaml'),
@@ -670,6 +675,16 @@ test('a secret-shaped tool result is refused at ingress before any reservation',
             agentic: true,
             allowFunctions: true,
           },
+          {
+            name: 'plain',
+            classification: 'project-source',
+            tokenHash: digest(plain),
+            projects: ['approved-project'],
+            aliases: ['anthropic-fast'],
+            limitNanos: '9000000000',
+            maxOutput: 4096,
+            approvals: [],
+          },
         ],
       }),
     );
@@ -681,11 +696,12 @@ test('a secret-shaped tool result is refused at ingress before any reservation',
         headers: { authorization: 'Bearer ' + auth },
         payload,
       });
-    const calls: string[] = [];
+    const calls: unknown[] = [];
     Object.assign(app.get(IncludedService), {
       send: async (url: string, init: RequestInit) => {
-        calls.push(url);
-        return fake(JSON.parse(String(init.body)));
+        const body = JSON.parse(String(init.body));
+        calls.push(body);
+        return fake(body);
       },
     });
     const config = loadIncluded();
@@ -727,8 +743,6 @@ test('a secret-shaped tool result is refused at ingress before any reservation',
         }),
       ).toBe(true);
     }
-    // Both tampered bodies are otherwise schema-valid; only the secret scan
-    // can refuse them.
     const leakyMessages = structuredClone(m2);
     leakyMessages.messages.at(-1).content[0].content = 'api_key = "ak123456789"';
     const leakyResponses = structuredClone(o2);
@@ -738,27 +752,37 @@ test('a secret-shaped tool result is refused at ingress before any reservation',
       ['responses', leakyResponses, agentO],
     ] as const) {
       const res = await send(route, body, auth);
-      expect(res.statusCode).toBe(403);
-      expect(res.json().error.code).toBe('unapproved_input');
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toContain('APPROVED');
     }
-    // The scan runs before reserve(): the refusals left zero open attempts
-    // and zero hold, and never reached the upstream transport.
-    expect(calls).toHaveLength(0);
-    for (const pool of ['review-a', 'review-b']) {
-      const audit = auditOf(db, pool);
-      expect(audit.openAttempts).toBe(0);
-      expect(audit.heldNanos).toBe('0');
-    }
-    // The same bodies without the secret are admitted, so the 403 above is
-    // the scan and not a grammar or approval failure.
-    expect((await send('messages', m2, agentA)).statusCode).toBe(200);
-    expect((await send('responses', o2, agentO)).statusCode).toBe(200);
     expect(calls).toHaveLength(2);
+    for (const wire of calls) {
+      const bytes = JSON.stringify(wire);
+      expect(bytes).toContain(REDACTED_CREDENTIAL);
+      expect(SECRET_SCAN.test(bytes)).toBe(false);
+    }
     for (const pool of ['review-a', 'review-b']) {
       const audit = auditOf(db, pool);
       expect(audit.openAttempts).toBe(0);
       expect(audit.heldNanos).toBe('0');
     }
+    const plainSecret = {
+      project: 'approved-project',
+      model: 'anthropic-fast',
+      stream: true,
+      max_tokens: 4096,
+      system: [{ type: 'text', text: 'ambient' }],
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'Read fixture\napi_key = "ak123456789"' }],
+        },
+      ],
+    };
+    const refused = await send('messages', plainSecret, plain);
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().error.code).toBe('unapproved_input');
+    expect(calls).toHaveLength(2);
   } finally {
     db.close();
     for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k];
@@ -909,11 +933,6 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
       type: 'object',
       properties: { path: 'string' },
     };
-    const splitSecret = structuredClone(m1);
-    splitSecret.messages[0].content = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)].map((text) => ({
-      type: 'text',
-      text,
-    }));
     const oNoToolsLoop = structuredClone(o2);
     delete oNoToolsLoop.tools;
     const oNoToolsChoice = structuredClone(o1);
@@ -926,6 +945,32 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
     delete oNoParams.tools[0].parameters;
     const oBadSchema = structuredClone(o1);
     oBadSchema.tools[0].parameters = { type: 'object', required: 'path' };
+    const credential = 'sk-' + 'a'.repeat(20);
+    const credentialToolA = structuredClone(m1);
+    credentialToolA.tools[0].name = credential;
+    const credentialToolO = structuredClone(o1);
+    credentialToolO.tools[0].name = credential;
+    const invalidCredentialToolA = structuredClone(m1);
+    invalidCredentialToolA.tools[0].name = 'Bearer ' + 'x'.repeat(24);
+    const withThinking = (block: Record<string, string>) => {
+      const body = structuredClone(m2);
+      body.messages[1].content.unshift(block);
+      return body;
+    };
+    const credentialSignature = withThinking({
+      type: 'thinking',
+      thinking: '',
+      signature: credential,
+    });
+    const credentialOpaque = withThinking({ type: 'redacted_thinking', data: credential });
+    const credentialThinkingText = withThinking({
+      type: 'thinking',
+      thinking: 'plan ' + 'Bearer ' + 'x'.repeat(24),
+      signature: 'valid-replay',
+    });
+    const begin = '-----BEGIN ' + 'TEST PRIVATE KEY' + '-----';
+    const missingArmor = structuredClone(m1);
+    missingArmor.messages[0].content[0].text += '\n' + begin + '\ncGF5bG9hZA';
     for (const [route, body, auth, status, code] of [
       ['messages', breakpoints, agentA, 422, 'unsupported_request'],
       ['messages', noToolsLoop, agentA, 422, 'unsupported_request'],
@@ -933,12 +978,18 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
       ['messages', undeclaredCall, agentA, 422, 'unsupported_request'],
       ['messages', blankText, agentA, 422, 'unsupported_request'],
       ['messages', badSchema, agentA, 422, 'unsupported_request'],
-      ['messages', splitSecret, agentA, 403, 'unapproved_input'],
       ['responses', oNoToolsLoop, agentO, 422, 'unsupported_request'],
       ['responses', oNoToolsChoice, agentO, 422, 'unsupported_request'],
       ['responses', oUndeclared, agentO, 422, 'unsupported_request'],
       ['responses', oNoParams, agentO, 422, 'unsupported_request'],
       ['responses', oBadSchema, agentO, 422, 'unsupported_request'],
+      ['messages', credentialToolA, agentA, 403, 'unapproved_input'],
+      ['responses', credentialToolO, agentO, 403, 'unapproved_input'],
+      ['messages', invalidCredentialToolA, agentA, 403, 'unapproved_input'],
+      ['messages', credentialSignature, agentA, 403, 'unapproved_input'],
+      ['messages', credentialOpaque, agentA, 403, 'unapproved_input'],
+      ['messages', credentialThinkingText, agentA, 403, 'unapproved_input'],
+      ['messages', missingArmor, agentA, 403, 'unapproved_input'],
     ] as const) {
       const res = await send(route, body, auth);
       expect(res.statusCode).toBe(status);
@@ -949,6 +1000,7 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
       const audit = auditOf(db, pool);
       expect(audit.openAttempts).toBe(0);
       expect(audit.heldNanos).toBe('0');
+      expect(audit.spentNanos).toBe('0');
     }
     // The untampered fixtures still pass admission end to end.
     expect((await send('messages', m2, agentA)).statusCode).toBe(200);
@@ -1112,11 +1164,18 @@ test('agentic seats complete Pi edit loops that replay reasoning or thinking', a
         }),
       ).toBe(true);
     }
-    // Refusals first, so the accepted loop below is not a resend of them: a
-    // secret in the edit's tool result stays 403, a reasoning item outside the
-    // replayed shape stays 422, and neither reaches the upstream or the ledger.
+    // A secret-shaped tool result is redacted and settles. Shape violations
+    // still refuse before transport: a reasoning item outside the replayed
+    // shape and an unknown item both stay 422.
     const secret = structuredClone(o[3]);
     secret.input.at(-1).output = 'Successfully replaced\nBearer ' + 'x'.repeat(24);
+    const redacted = await send('responses', secret, agentO);
+    expect(redacted.statusCode).toBe(200);
+    expect(redacted.body).toContain('APPROVED');
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]).toContain(REDACTED_CREDENTIAL);
+    expect(SECRET_SCAN.test(forwarded[0]!)).toBe(false);
+    forwarded.length = 0;
     const tampered = structuredClone(o[3]);
     tampered.input.find((i: { type?: string }) => i.type === 'reasoning').note = 'unknown';
     const unknownItem = structuredClone(o[3]);
@@ -1124,14 +1183,10 @@ test('agentic seats complete Pi edit loops that replay reasoning or thinking', a
       type: 'item_reference',
       id: 'rs_' + 'c'.repeat(50),
     });
-    for (const [body, status, code] of [
-      [secret, 403, 'unapproved_input'],
-      [tampered, 422, 'unsupported_request'],
-      [unknownItem, 422, 'unsupported_request'],
-    ] as const) {
+    for (const body of [tampered, unknownItem]) {
       const res = await send('responses', body, agentO);
-      expect(res.statusCode).toBe(status);
-      expect(res.json().error.code).toBe(code);
+      expect(res.statusCode).toBe(422);
+      expect(res.json().error.code).toBe('unsupported_request');
     }
     expect(forwarded).toHaveLength(0);
     for (const [route, bodies, token] of [
@@ -1147,16 +1202,17 @@ test('agentic seats complete Pi edit loops that replay reasoning or thinking', a
       }
     }
     expect(forwarded).toHaveLength(8);
-    // The messages turn that replayed thinking reached the upstream with both
-    // edit calls and results intact, the opaque signature dropped, and thinking
-    // explicitly disabled so the upstream does not require the replay.
+    // The messages turn that replayed thinking reached the upstream with the
+    // signed block byte-identical in position, both edit calls and results
+    // intact, and no thinking field forced onto the request.
     const messagesReplay = JSON.parse(forwarded[m.length - 1]!);
-    expect(messagesReplay.thinking).toEqual({ type: 'disabled' });
-    expect(forwarded[m.length - 1]).not.toContain('ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=');
-    for (const msg of messagesReplay.messages)
-      for (const b of msg.content)
-        expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+    expect(messagesReplay.thinking).toBeUndefined();
+    const replayedThinking = m[3].messages[5].content[0];
+    expect(JSON.stringify(messagesReplay.messages[5].content[0])).toBe(
+      JSON.stringify(replayedThinking),
+    );
     expect(messagesReplay.messages[5].content.map((b: { type?: string }) => b.type)).toEqual([
+      'thinking',
       'tool_use',
       'tool_use',
     ]);

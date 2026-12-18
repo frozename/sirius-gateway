@@ -15,7 +15,7 @@
 //   1 promote, then config-only rollback, then forward-revert rollback at a higher generation
 //   2 each multi-turn tool-loop call reserves and settles
 //   3 an identical resend gives 409
-//   4 a secret in a tool result gives 403 and leaves no hold
+//   4 a secret in a tool result is redacted, settles and leaves no hold
 //   5 each faulted upstream mode (error, timeout, network failure) leaves exactly the documented durable hold
 //   6 zero open attempts apart from those documented holds
 // plus two supporting drills: S (one dispatch holds the single in-flight slot)
@@ -83,11 +83,13 @@ const TARGETS = ['https://api.openai.com/v1/responses', 'https://api.anthropic.c
 class Rehearsal extends IncludedService {
   mode: Mode = 'ok';
   sent = 0;
+  wires: string[] = [];
   gate: Promise<void> = Promise.resolve();
   protected override send(url: string, init: RequestInit): Promise<Response> {
     if (!TARGETS.includes(url)) return Promise.reject(Error('offline'));
     this.sent++;
     const body = JSON.parse(String(init.body));
+    this.wires.push(JSON.stringify(body));
     const signal = init.signal!;
     switch (this.mode) {
       case 'error':
@@ -400,7 +402,7 @@ const results: Result[] = [
   ['1', 'promote, config-only rollback, forward-revert rollback at a higher generation'],
   ['2', 'each multi-turn tool-loop call reserves and settles'],
   ['3', 'an identical resend gives 409'],
-  ['4', 'a secret in a tool result gives 403 and leaves no hold'],
+  ['4', 'a secret in a tool result is redacted, settles and leaves no hold'],
   ['5', 'each faulted upstream mode leaves exactly the documented durable hold'],
   ['6', 'zero open attempts apart from the documented holds'],
   ['S', 'one agentic dispatch holds the single in-flight slot until it settles'],
@@ -531,9 +533,11 @@ try {
   }
   pass('3');
 
-  // 4. A secret-shaped tool result is refused before reservation.
+  // 4. A secret-shaped tool result is redacted before transport, then settles.
   current = '4';
   const secretShaped = ['sk', 'rehearsal', 'synthetic', 'value'].join('-');
+  const scan =
+    /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
   for (const [route, , token] of ROUTES) {
     const body = await fixture(route, 2);
     if (route === 'messages')
@@ -544,18 +548,23 @@ try {
       for (const i of body.input)
         if (i.type === 'function_call_output') i.output = 'fixture line one\n' + secretShaped;
     const before = count('attempts'),
-      history = count('history'),
-      sent = svc.sent;
+      sent = svc.sent,
+      wires = svc.wires.length;
     const r = await call(route, token, body);
-    must(r.status === 403 && r.text.includes('unapproved_input'), `${route}: HTTP ${r.status}`);
+    must(r.status === 200 && r.text.includes('APPROVED'), `${route}: HTTP ${r.status}`);
     must(
-      count('attempts') === before && count('history') === history && svc.sent === sent,
-      route + ': refused body reached the ledger or upstream',
+      count('attempts') === before + 1 && svc.sent === sent + 1 && svc.wires.length === wires + 1,
+      route + ': redacted body did not reserve and reach upstream exactly once',
+    );
+    const wire = svc.wires.at(-1)!;
+    must(
+      wire.includes('[REDACTED:credential]') && !scan.test(wire),
+      route + ': forwarded wire still carries a secret-shaped string',
     );
     must(openAttempts().length === 0, route + ': hold left');
     record(
       '4',
-      `${route}: secret in tool result -> 403 unapproved_input, no attempt, no hold, no send`,
+      `${route}: secret in tool result -> [REDACTED:credential], one settled attempt, no hold`,
     );
   }
   pass('4');

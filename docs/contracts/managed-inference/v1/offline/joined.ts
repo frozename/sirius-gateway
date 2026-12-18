@@ -7,6 +7,9 @@ import {
 } from '../../../../../apps/sirius-api/src/included/config.ts';
 import { Ledger } from '../../../../../libs/sirius-policy/src/credits/ledger.ts';
 import { fake } from './events';
+const SECRET_SCAN =
+  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+const REDACTED_CREDENTIAL = '[REDACTED:credential]';
 const [llama, pen, pi] = process.argv.slice(2) as [string, string, string];
 const { startAgentServer } = await import(llama + '/packages/remote/src/server/serve.ts');
 const { includedCostStatus, includedCapacity, includedForecast } = await import(
@@ -145,10 +148,12 @@ for (const p of providers)
   )
     throw Error('grant');
 const svc = app.get(IncludedService);
+const upstreamWires: string[] = [];
 
 Object.assign(svc, {
   send: async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
+    upstreamWires.push(JSON.stringify(body));
     return fake(body);
   },
 });
@@ -414,13 +419,8 @@ try {
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
-    const attempts = () =>
-      conservative.providers.map((p: any) => {
-        const s = db2.status(p.poolId);
-        return s.heldNanos + '/' + s.spentNanos;
-      });
-    // Row counts, read on a separate read-only connection, so a refusal that
-    // writes and immediately settles a zero-cost attempt is still caught.
+    // Row counts, read on a separate read-only connection, so a zero-cost or
+    // duplicated write cannot hide behind the status projection.
     const rows = () => {
       const ro = new Database(ledger2, { readonly: true });
       try {
@@ -448,38 +448,38 @@ try {
         if (rows().attempts !== prior + 1)
           throw Error('agentic ' + route + ' turn ' + n + ' did not write exactly one attempt');
       }
-      const before = attempts();
-      const counted = rows();
       // The request hash, not Idempotency-Key, is the dedupe key: an identical
       // resend is refused before any reservation.
       const resend = await post(route, token, await fixture(route, 1));
       if (resend.status !== 409 || !(await resend.text()).includes('admission_refused'))
         throw Error('agentic ' + route + ' identical resend admitted');
-      // A secret-shaped tool result is refused before the ledger is touched.
+      const counted = rows();
+      // A secret-shaped tool result is redacted before transport, then settles.
       const leak = await fixture(route, 2);
       const secretShaped = ['sk', 'joined', 'synthetic', 'value'].join('-');
       for (const item of leak.messages ?? leak.input)
         if (item.type === 'function_call_output') item.output = secretShaped;
         else if (Array.isArray(item.content))
           for (const b of item.content) if (b.type === 'tool_result') b.content = secretShaped;
-      const refused = await post(route, token, leak);
-      if (refused.status !== 403 || !(await refused.text()).includes('unapproved_input'))
-        throw Error('agentic ' + route + ' secret tool result admitted');
+      const wireCount = upstreamWires.length;
+      const redacted = await post(route, token, leak);
+      const text = await redacted.text();
+      if (redacted.status !== 200 || !text.includes('APPROVED'))
+        throw Error('agentic ' + route + ' redacted tool result failed');
+      if (upstreamWires.length !== wireCount + 1)
+        throw Error('agentic ' + route + ' redacted tool result did not reach upstream once');
+      const wire = upstreamWires.at(-1) ?? '';
+      if (!wire.includes(REDACTED_CREDENTIAL) || SECRET_SCAN.test(wire))
+        throw Error('agentic ' + route + ' upstream wire carries a secret-shaped string');
       const after = rows();
-      if (
-        attempts().join() !== before.join() ||
-        after.attempts !== counted.attempts ||
-        after.history !== counted.history
-      )
-        throw Error('agentic ' + route + ' refusal reached the ledger');
+      if (after.attempts !== counted.attempts + 1 || after.history !== counted.history + 2)
+        throw Error('agentic ' + route + ' redacted tool result did not reserve and settle once');
+      if (conservative.providers.some((p: any) => db2.status(p.poolId).heldNanos !== '0'))
+        throw Error('agentic ' + route + ' redacted tool result left a hold');
       console.log(
         'agentic',
         route,
-        'three turns settled (1 attempt each), resend 409, secret tool result 403, attempts',
-        after.attempts,
-        'history',
-        after.history,
-        'unchanged',
+        'three turns settled (1 attempt each), resend 409, secret tool result redacted and settled',
       );
     }
     for (const p of conservative.providers) {

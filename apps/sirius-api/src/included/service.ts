@@ -1,4 +1,4 @@
-import { agenticBody, scopedBody, UnapprovedContext } from './scoped';
+import { agenticBody, credentialShaped, scopedBody, UnapprovedContext } from './scoped';
 import { Injectable } from '@nestjs/common';
 import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
@@ -30,6 +30,54 @@ async function bounded(response: Response) {
   } finally {
     await reader.cancel().catch(() => {});
   }
+}
+
+async function logUpstreamError(response: Response) {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (size < 4096) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const remaining = 4096 - size;
+        chunks.push(value.slice(0, remaining));
+        size += Math.min(value.length, remaining);
+        if (value.length >= remaining) break;
+      }
+    } catch {
+      // A partial error body is still bounded and never fatal to the refusal path.
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+  let type: unknown, code: unknown;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString());
+    if (parsed && typeof parsed === 'object' && 'error' in parsed) {
+      const error = (parsed as { error: unknown }).error;
+      if (error && typeof error === 'object') {
+        type = (error as { type?: unknown }).type;
+        code = (error as { code?: unknown }).code;
+      }
+    }
+  } catch {
+    // Non-JSON and truncated upstream error bodies carry no loggable detail.
+  }
+  const safeDetail = (value: unknown) =>
+    typeof value === 'string' && /^[a-z0-9_.-]{1,48}$/.test(value) && !credentialShaped(value)
+      ? value
+      : 'other';
+  const detail: string[] = [];
+  for (const [key, value] of [
+    ['error.type', type],
+    ['error.code', code],
+  ] as const)
+    if (value !== undefined) detail.push(key + '=' + JSON.stringify(safeDetail(value)));
+  console.error(
+    'included upstream status ' + response.status + (detail.length ? ' ' + detail.join(' ') : ''),
+  );
 }
 
 @Injectable()
@@ -257,12 +305,13 @@ export class IncludedService {
         await response.body?.cancel();
         return refuse();
       }
-      if (response.status !== 200 || !response.body) {
-        await response.body?.cancel();
+      if (response.status !== 200) {
+        await logUpstreamError(response);
         return response.status === 429
           ? refuse(429, 'provider_limited')
           : refuse(502, 'upstream_unconfirmed');
       }
+      if (!response.body) return refuse(502, 'upstream_unconfirmed');
       const type = response.headers.get('content-type')?.split(';')[0]?.trim();
       const meter = new Observation(model, payload.max);
       const db = ledger;
