@@ -247,6 +247,8 @@ test('simple admin lists, charges and releases open reservations', () => {
       spentNanos: '250000000',
       heldNanos: '0',
       openReservations: 0,
+      warning:
+        'Use release only for a call known not to have been billed; a live call that later completes is still charged.',
     });
     expect(admin(['simple', 'reservations', 'simple-a'])).toEqual([]);
     expect(admin(['simple', 'charge', 'other-pool', firstId])).toBe(false);
@@ -324,6 +326,53 @@ test('simple admission persists intent, holds capacity and releases by reservati
       db.close();
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a released simple reservation never self-charges but a late settle charges once', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-late-settle-');
+  const file = dir + '/simple.db';
+  const time = fakeClock();
+  try {
+    const db = new SimpleStore(file);
+    try {
+      db.setCap('simple-a', '1000000000');
+      const admitted = db.admit('simple-a', 250000000n);
+      if (!admitted.accepted) throw Error('admission refused');
+      db.releaseReservation(admitted.reservation.id, {
+        reason: 'test-release',
+      });
+      time.advance(150001);
+      expect(db.status('simple-a')).toMatchObject({
+        spentNanos: '0',
+        heldNanos: '0',
+        openReservations: 0,
+      });
+      expect(db.reservation(admitted.reservation.id)).toMatchObject({
+        state: 'released',
+      });
+
+      db.settleReservation(admitted.reservation.id, 100000000n, 'settle', {
+        actualNanos: '100000000',
+      });
+      expect(db.reservation(admitted.reservation.id)).toMatchObject({
+        state: 'settled',
+      });
+      expect(db.status('simple-a').spentNanos).toBe('100000000');
+      db.settleReservation(admitted.reservation.id, 200000000n, 'settle', {
+        actualNanos: '200000000',
+      });
+      expect(db.status('simple-a').spentNanos).toBe('100000000');
+      expect(
+        db.events('simple-a', 10).filter((event) => event.action === 'late-settle'),
+      ).toHaveLength(1);
+      expect(db.events('simple-a', 10).some((event) => event.action === 'settle')).toBe(false);
+    } finally {
+      db.close();
+    }
+  } finally {
+    time.restore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -468,8 +517,13 @@ test('simple admission applies recovered spend before the cap decision', () => {
       const stale = db.admit('simple-a', 250000000n);
       if (!stale.accepted) throw Error('initial admission refused');
       time.advance(150001);
-      expect(db.admit('simple-a', 100000000n)).toEqual({ accepted: false, reason: 'cap' });
-      expect(db.reservation(stale.reservation.id)).toMatchObject({ state: 'settled' });
+      expect(db.admit('simple-a', 100000000n)).toEqual({
+        accepted: false,
+        reason: 'cap',
+      });
+      expect(db.reservation(stale.reservation.id)).toMatchObject({
+        state: 'settled',
+      });
       expect(db.status('simple-a')).toMatchObject({
         spentNanos: '250000000',
         heldNanos: '0',

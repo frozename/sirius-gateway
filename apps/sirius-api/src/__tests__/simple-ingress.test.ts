@@ -121,14 +121,14 @@ function successfulStream() {
   );
 }
 
-function policy(maxOutput = 1024, conservative = false) {
+function policy(maxOutput = 1024, conservative = false, limitNanos = '9000000000') {
   const simple = {
     name: 'simple-agent',
     classification: 'project-source',
     tokenHash: digest('simple-token'),
     projects: ['approved-project'],
     aliases: ['openai-fast'],
-    limitNanos: '9000000000',
+    limitNanos,
     maxOutput,
     approvals: [],
     allowFunctions: false,
@@ -164,14 +164,18 @@ function fakeClock() {
   };
 }
 
-async function scenario(options: { maxOutput?: number; mixed?: boolean } = {}) {
+async function scenario(
+  options: { maxOutput?: number; mixed?: boolean; limitNanos?: string } = {},
+) {
   const app = await createE2eApp();
   const dir = mkdtempSync(tmpdir() + '/sirius-simple-e2e-');
   const old = { ...process.env };
   writeFileSync(dir + '/inventory.yaml', options.mixed ? mixedInventory : inventory);
   writeFileSync(
     dir + '/policy',
-    JSON.stringify(policy(options.maxOutput ?? 1024, options.mixed === true)),
+    JSON.stringify(
+      policy(options.maxOutput ?? 1024, options.mixed === true, options.limitNanos ?? '9000000000'),
+    ),
   );
   Object.assign(process.env, {
     LLAMACTL_PROVIDERS_FILE: dir + '/inventory.yaml',
@@ -365,6 +369,94 @@ test('cap and pause refuse before transport and resume restores service', async 
     expect(resumed.statusCode).toBe(200);
     expect(state.calls).toHaveLength(1);
   } finally {
+    await state.cleanup();
+  }
+});
+
+test('a tiny simple client limit still admits a request reserved up to the pool cap', async () => {
+  const estimate = bound('gpt-6-luna', 1024);
+  const state = await scenario({ limitNanos: '1' });
+  try {
+    expect(admin(['simple', 'set-cap', 'simple-a', String(estimate) + 'nanos'])).toMatchObject({
+      capNanos: String(estimate),
+    });
+    const response = await state.send('responses', requestBody());
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain('response.completed');
+    expect(state.calls).toHaveLength(1);
+  } finally {
+    await state.cleanup();
+  }
+});
+
+test('capacity age-recovers a stale simple reservation before reporting slots', async () => {
+  const state = await scenario();
+  const time = fakeClock();
+  try {
+    const estimate = bound('gpt-6-luna', 1024);
+    expect(admin(['simple', 'set-cap', 'simple-a', String(estimate * 2n) + 'nanos'])).toMatchObject(
+      { capNanos: String(estimate * 2n) },
+    );
+    let staleId = '';
+    const setup = new SimpleStore(state.dir + '/simple.db', { recover: false });
+    try {
+      const admitted = setup.admit('simple-a', estimate);
+      if (!admitted.accepted) throw Error('stale admission refused');
+      staleId = admitted.reservation.id;
+    } finally {
+      setup.close();
+    }
+
+    const capacity = async () => {
+      const response = await state.service.handle(
+        'capacity',
+        'simple-token',
+        undefined,
+        undefined,
+        new AbortController().signal,
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()) as {
+        resources: {
+          resource: string;
+          availability: string;
+          maxConcurrency: number;
+          freeSlots: number;
+        }[];
+      };
+    };
+    const slot = (report: Awaited<ReturnType<typeof capacity>>) =>
+      report.resources.find((entry) => entry.resource === 'openai-fast');
+    expect(slot(await capacity())).toMatchObject({
+      availability: 'unavailable',
+      maxConcurrency: 1,
+      freeSlots: 0,
+    });
+
+    time.advance(150001);
+    expect(slot(await capacity())).toMatchObject({
+      availability: 'available',
+      maxConcurrency: 1,
+      freeSlots: 1,
+    });
+    const recovered = simpleStatus(state.dir);
+    expect(recovered).toMatchObject({
+      spentNanos: String(estimate),
+      heldNanos: '0',
+      openReservations: 0,
+    });
+    expect(
+      recovered.events.filter(
+        (event) =>
+          event.action === 'crash-recovered' &&
+          typeof event.detail === 'object' &&
+          event.detail !== null &&
+          'reservationId' in event.detail &&
+          event.detail.reservationId === staleId,
+      ),
+    ).toHaveLength(1);
+  } finally {
+    time.restore();
     await state.cleanup();
   }
 });

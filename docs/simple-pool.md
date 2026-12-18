@@ -38,10 +38,12 @@ managedProviders:
 
 Bind a project-source client to the public alias in the included policy.
 The usual scoped admission schema, agentic redaction and wire-size cap
-still apply. `maxOutput` may be as high as `32768`. Changes to a simple
-client's aliases, `maxOutput`, `limitNanos` or agentic settings take
-effect when the policy file is reloaded; they do not change the ledger
-manifest and do not need a generation bump or re-enrolment.
+still apply. `maxOutput` may be as high as `32768`. A simple client's
+`limitNanos` is ignored: the pool cap is the sole money control. The
+field remains required for schema compatibility. Changes to a simple
+client's aliases, `maxOutput` or agentic settings take effect when the
+policy file is reloaded; they do not change the ledger manifest and do
+not need a generation bump or re-enrolment.
 
 ## Operate
 
@@ -76,8 +78,12 @@ one counted row rather than filling the table.
 `simple reservations` lists each open reservation's `id`, `ageMs`,
 `estimateNanos` and `estimateUsd`. `charge` and `release` are the
 owner's last-resort repair operations for an open reservation. Charge
-settles it at its estimate; release drops it without a debit. Both print
-the normalized estimate and refreshed pool status as JSON.
+settles it at its estimate. Release drops the open hold without an
+immediate debit, but use it only for a call known not to have been
+billed: if that live call later completes, the completion is still
+charged and recorded as `late-settle`. Both print the normalized
+estimate and refreshed pool status as JSON; release also includes a
+`warning` field repeating that caution.
 
 ## Failure behavior
 
@@ -111,9 +117,10 @@ reservation is deliberately left open, an error is written to stderr,
 and the pool remains busy rather than making the debit disappear. Every
 upstream call is hard-bounded to 90 seconds, so an open reservation
 older than 150 seconds is dead. Sirius settles that reservation at its
-estimate once and records `crash-recovered` both when opening the
-database and inside admission before returning `pool_busy`. A fresher
-open reservation still blocks admission normally.
+estimate once and records `crash-recovered` when opening the database,
+inside admission before returning `pool_busy`, and when pool status or
+capacity is read. A fresher open reservation still blocks admission
+normally.
 
 The simple database is expenditure accounting for the local cap, not a
 provider statement or proof of final billing.

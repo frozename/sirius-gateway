@@ -6,6 +6,9 @@ import { hash, identifier, Ledger, grantSchema, nanos } from '@sirius/policy/cre
 import { approvedBody, digest, ledgerPath, loadIncluded } from './config';
 import { formatSimpleUsd, parseSimpleAmount, SimpleStore, simplePath } from './simple';
 
+const SIMPLE_RELEASE_WARNING =
+  'Use release only for a call known not to have been billed; a live call that later completes is still charged.';
+
 function simpleAdmin(args: string[]) {
   const [sub, pool, argument, ...extra] = args;
   if (!sub || extra.length) throw Error('invalid simple command');
@@ -52,6 +55,7 @@ function simpleAdmin(args: string[]) {
         reservationState: db.reservation(reservation.id)?.state,
         estimateNanos: reservation.estimateNanos,
         estimateUsd: formatSimpleUsd(reservation.estimateNanos),
+        ...(sub === 'release' ? { warning: SIMPLE_RELEASE_WARNING } : {}),
       };
     }
     if (sub === 'set-cap') db.setCap(target!, value!);

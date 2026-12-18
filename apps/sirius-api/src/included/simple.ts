@@ -249,14 +249,19 @@ export class SimpleStore {
     return row ? this.reservationFrom(row) : undefined;
   }
 
-  openReservations(pool: string) {
-    const id = identifier.parse(pool);
+  private openReservationRows(pool: string) {
     return this.db
       .query<ReservationRow, [string]>(
         "SELECT * FROM reservation WHERE pool_id=? AND state='open' ORDER BY started_at",
       )
-      .all(id)
+      .all(pool)
       .map((row) => this.reservationFrom(row));
+  }
+
+  openReservations(pool: string) {
+    const id = identifier.parse(pool);
+    this.recoverExpired();
+    return this.openReservationRows(id);
   }
 
   private insertEvent(pool: string, name: string, detail: unknown, at: number) {
@@ -372,7 +377,7 @@ export class SimpleStore {
           return { accepted: false, reason };
         };
         if (row.paused) return refuse('paused', 'pause-refused', {});
-        const open = this.openReservations(id);
+        const open = this.openReservationRows(id);
         const held = open.reduce((total, item) => total + BigInt(item.estimateNanos), 0n);
         if (open.length)
           return refuse('busy', 'busy-refused', {
@@ -413,7 +418,9 @@ export class SimpleStore {
         const row = this.reservationRow(parsed);
         if (!row) throw Error('unknown reservation');
         if (row.state === 'settled') return;
-        if (row.state !== 'open') throw Error('reservation is not open');
+        if (row.state !== 'open' && row.state !== 'released')
+          throw Error('reservation is not open');
+        const late = row.state === 'released';
         const pool = this.read(row.pool_id);
         this.db.run('UPDATE pool SET spent_nanos=?, updated_at=? WHERE pool_id=?', [
           String(BigInt(pool.spent_nanos) + BigInt(amount)),
@@ -421,13 +428,13 @@ export class SimpleStore {
           row.pool_id,
         ]);
         const changed = this.db.run(
-          "UPDATE reservation SET state='settled' WHERE id=? AND state='open'",
-          [parsed],
+          "UPDATE reservation SET state='settled' WHERE id=? AND state=?",
+          [parsed, row.state],
         );
         if (changed.changes !== 1) throw Error('reservation state changed');
         this.insertEvent(
           row.pool_id,
-          event,
+          late ? 'late-settle' : event,
           { ...detailObject(detail), reservationId: parsed },
           at,
         );
@@ -530,8 +537,9 @@ export class SimpleStore {
   }
 
   status(pool: string): SimplePoolStatus {
+    this.recoverExpired();
     const row = this.read(pool);
-    const open = this.openReservations(row.pool_id);
+    const open = this.openReservationRows(row.pool_id);
     const held = open.reduce((total, item) => total + BigInt(item.estimateNanos), 0n);
     const remaining = BigInt(row.cap_nanos) - BigInt(row.spent_nanos) - held;
     return {
