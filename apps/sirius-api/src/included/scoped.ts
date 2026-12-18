@@ -396,14 +396,15 @@ const jsonArguments = z
       return false;
     }
   }, 'arguments must be a JSON object');
-// Anthropic can return a thinking block even when the request never enabled
-// thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
-// Only that replayed shape is admitted. The thinking text, signature and
-// redacted data are bounded to limit parsing work and scan-checked without
+// Anthropic can return thinking blocks even when the request never enabled
+// thinking, and Pi replays them verbatim ahead of the assistant tool_use
+// blocks. Only that replayed shape is admitted. The thinking text, signature
+// and redacted data are bounded to limit parsing work and scan-checked without
 // mutation: changing signed text breaks replay verification, and the opaque
 // values cannot be redacted without corrupting them. A credential-shaped
-// match is therefore a policy refusal; a clean block is forwarded untouched.
+// match is therefore a policy refusal; clean blocks are forwarded untouched.
 const MAX_THINKING_OPAQUE = 131072;
+const MAX_LEADING_THINKING = 8;
 const thinkingBlock = z.strictObject({
   type: z.literal('thinking'),
   thinking: z.string().max(96000),
@@ -510,19 +511,28 @@ const anthropicAgentic = z
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
-      if (msg.role === 'assistant') {
-        // Anthropic replays a signed thinking prefix only immediately ahead
-        // of the tool calls whose reasoning it signed. A thinking block in
-        // any other position is not a shape Pi can prove it replayed.
-        const toolUseRun =
-          msg.content.length > 1 && msg.content.slice(1).every((b) => b.type === 'tool_use');
-        for (const [position, b] of msg.content.entries())
-          if (
-            (b.type === 'thinking' || b.type === 'redacted_thinking') &&
-            (position !== 0 || !toolUseRun)
-          )
-            ctx.addIssue({ code: 'custom', message: 'thinking placement' });
-      }
+      // Anthropic replays thinking only as a contiguous prefix immediately
+      // ahead of the tool calls whose reasoning it carries. A thinking block
+      // in any other position is not a shape Pi can prove it replayed.
+      let leadingThinking = 0;
+      while (
+        leadingThinking < msg.content.length &&
+        (msg.content[leadingThinking]!.type === 'thinking' ||
+          msg.content[leadingThinking]!.type === 'redacted_thinking')
+      )
+        leadingThinking++;
+      const replayedThinking =
+        msg.role === 'assistant' &&
+        leadingThinking > 0 &&
+        leadingThinking <= MAX_LEADING_THINKING &&
+        leadingThinking < msg.content.length &&
+        msg.content.slice(leadingThinking).every((b) => b.type === 'tool_use');
+      for (const [position, b] of msg.content.entries())
+        if (
+          (b.type === 'thinking' || b.type === 'redacted_thinking') &&
+          (position >= leadingThinking || !replayedThinking)
+        )
+          ctx.addIssue({ code: 'custom', message: 'thinking placement' });
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
