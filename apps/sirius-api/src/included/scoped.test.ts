@@ -576,6 +576,53 @@ for (const route of ['responses', 'messages'] as const) {
   });
 }
 
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic credential-shaped constrained ids are policy refusals', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const credential = 'sk-' + 'a'.repeat(20);
+    const invalidGrammar = 'Bearer ' + 'x'.repeat(24);
+    const tool = structuredClone(t1);
+    tool.tools[0]!.name = credential;
+    expect(() => run(tool)).toThrow(UnapprovedContext);
+    const invalidTool = structuredClone(t1);
+    invalidTool.tools[0]!.name = invalidGrammar;
+    expect(() => run(invalidTool)).toThrow(UnapprovedContext);
+    const call = structuredClone(t2);
+    if (o) {
+      const functionCall = call.input.find((i) => i.type === 'function_call')!;
+      const output = call.input.find((i) => i.type === 'function_call_output')!;
+      functionCall.call_id = credential;
+      output.call_id = credential;
+    } else {
+      call.messages[1]!.content[0]!.id = credential;
+      call.messages[2]!.content[0]!.tool_use_id = credential;
+    }
+    expect(() => run(call)).toThrow(UnapprovedContext);
+    const invalidCall = structuredClone(t2);
+    if (o) {
+      const functionCall = invalidCall.input.find((i) => i.type === 'function_call')!;
+      const output = invalidCall.input.find((i) => i.type === 'function_call_output')!;
+      functionCall.call_id = invalidGrammar;
+      output.call_id = invalidGrammar;
+    } else {
+      invalidCall.messages[1]!.content[0]!.id = invalidGrammar;
+      invalidCall.messages[2]!.content[0]!.tool_use_id = invalidGrammar;
+    }
+    expect(() => run(invalidCall)).toThrow(UnapprovedContext);
+    if (o) {
+      const item = structuredClone(t2);
+      item.input.find((i) => i.type === 'function_call')!.id = 'fc_-' + credential;
+      expect(() => run(item)).toThrow(UnapprovedContext);
+      const invalidItem = structuredClone(t2);
+      invalidItem.input.find((i) => i.type === 'function_call')!.id = 'fc_-' + invalidGrammar;
+      expect(() => run(invalidItem)).toThrow(UnapprovedContext);
+    }
+  });
+}
+
 test('responses agentic requires at least one user item', async () => {
   const t1 = await turn('responses', 1);
   const noUser = {
@@ -680,13 +727,38 @@ test('responses agentic redacts inside decoded function_call arguments and re-se
   const keyed = structuredClone(t2);
   keyed.input.find((i) => i.type === 'function_call')!.arguments =
     '{"\\u0041KIAABCDEFGHIJKLMNOP":"fixture.txt"}';
-  expect(argumentsOf(run(keyed).wire)).toBe(
-    '{"' + PLACEHOLDER + '":"fixture.txt"}',
-  );
+  expect(argumentsOf(run(keyed).wire)).toBe('{"' + PLACEHOLDER + '":"fixture.txt"}');
   const valued = structuredClone(t2);
   valued.input.find((i) => i.type === 'function_call')!.arguments =
     '{"note":"\\u0042earer fake123456789"}';
   expect(argumentsOf(run(valued).wire)).toBe('{"note":"' + PLACEHOLDER + '"}');
+});
+
+test('responses agentic rejects duplicate argument keys in either order', async () => {
+  const t2 = await turn('responses', 2);
+  const run = (raw: unknown) => agenticBody('responses', raw, ['approved-project']);
+  const credential = 'api_key=' + 'y'.repeat(20);
+  const set = (args: string) => {
+    const body = structuredClone(t2);
+    body.input.find((i) => i.type === 'function_call')!.arguments = args;
+    return body;
+  };
+  for (const args of [
+    '{"note":"' + credential + '","note":"safe"}',
+    '{"note":"safe","note":"' + credential + '"}',
+    '{"\\u006eote":"' + credential + '","note":"safe"}',
+    '{"outer":{"note":"' + credential + '","note":"safe"}}',
+  ]) {
+    let error: unknown;
+    try {
+      run(set(args));
+    } catch (e) {
+      error = e;
+    }
+    // Duplicate keys are a malformed replay shape (422), not a policy refusal.
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
+  }
 });
 
 test('responses agentic arguments must be a bounded JSON object', async () => {
@@ -1075,70 +1147,181 @@ test('responses agentic refuses a function tool with no parameters object', asyn
 });
 
 for (const route of ['responses', 'messages'] as const) {
-  test(route + ' agentic redaction covers a credential split across adjacent text blocks', async () => {
+  test(
+    route + ' agentic redaction covers a credential split across adjacent text blocks',
+    async () => {
+      const o = route === 'responses';
+      const t1 = await turn(route, 1);
+      const t2 = await turn(route, 2);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      // Each half alone survives the per-string scan; the join matches it.
+      const halves = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)];
+      const solo = (text: string) => {
+        const body = structuredClone(t1);
+        if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
+        else body.messages[0]!.content[0]!.text = text;
+        return body;
+      };
+      for (const h of halves) expect(() => run(solo(h))).not.toThrow();
+      const split = structuredClone(t1);
+      if (o)
+        split.input[1]!.content = halves.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        split.messages[0]!.content = halves.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      expectRedactedWire(run(split).wire);
+      // When the span leaves text on both sides, only the matched span is
+      // replaced: the surrounding context survives in order.
+      const contextual = structuredClone(t1);
+      const withContext = ['before ' + halves[0]!, halves[1] + ' after'];
+      if (o)
+        contextual.input[1]!.content = withContext.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        contextual.messages[0]!.content = withContext.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      const contextualWire = run(contextual).wire;
+      const contextualBlocks = (
+        o
+          ? (contextualWire as { input: FixtureItem[] }).input[1]!.content
+          : (contextualWire as { messages: FixtureMessage[] }).messages[0]!.content
+      ) as FixtureItem[];
+      expect(contextualBlocks.map((b) => b.text).join('')).toBe('before ' + PLACEHOLDER + ' after');
+      // The same split inside a tool_result content array or a
+      // function_call_output output array is redacted identically.
+      const splitResult = structuredClone(t2);
+      if (o)
+        splitResult.input.at(-1)!.output = halves.map((text) => ({
+          type: 'input_text',
+          text,
+        }));
+      else
+        splitResult.messages.at(-1)!.content[0]!.content = halves.map((text) => ({
+          type: 'text',
+          text,
+        }));
+      expectRedactedWire(run(splitResult).wire);
+    },
+  );
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(
+    route + ' agentic redaction covers a credential split across string array elements',
+    async () => {
+      const o = route === 'responses';
+      const t2 = await turn(route, 2);
+      const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+      const halves = ['before Bearer tok', 'en-' + 'x'.repeat(16) + ' after'];
+      const body = structuredClone(t2);
+      if (o)
+        body.input.find((i) => i.type === 'function_call')!.arguments = JSON.stringify({
+          path: 'fixture.txt',
+          command: halves,
+        });
+      else body.messages[1]!.content[0]!.input = { path: 'fixture.txt', command: halves };
+      const { wire } = run(body);
+      const command = o
+        ? (
+            JSON.parse(
+              (wire as { input: FixtureItem[] }).input.find((i) => i.type === 'function_call')!
+                .arguments!,
+            ) as { command: string[] }
+          ).command
+        : (
+            (wire as { messages: FixtureMessage[] }).messages[1]!.content[0]!.input as {
+              command: string[];
+            }
+          ).command;
+      expect(command).toEqual(['before ' + PLACEHOLDER, ' after']);
+      expect(command.join('')).toBe('before ' + PLACEHOLDER + ' after');
+      expectRedactedWire(wire);
+    },
+  );
+}
+
+test('messages agentic redaction covers a credential split across adjacent tool_result siblings', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  const results = body.messages[6]!.content;
+  expect(results.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
+  results[0]!.content = 'before Bearer tok';
+  results[1]!.content = 'en-' + 'x'.repeat(16) + ' after';
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const forwarded = messagesOf(wire)[6]!.content;
+  expect(forwarded.map((b) => b.content)).toEqual(['before ' + PLACEHOLDER, ' after']);
+  expectRedactedWire(wire);
+});
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redacts the whole private-key armor block or refuses it', async () => {
     const o = route === 'responses';
     const t1 = await turn(route, 1);
-    const t2 = await turn(route, 2);
     const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-    // Each half alone survives the per-string scan; the join matches it.
-    const halves = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)];
-    const solo = (text: string) => {
-      const body = structuredClone(t1);
-      if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
-      else body.messages[0]!.content[0]!.text = text;
-      return body;
-    };
-    for (const h of halves) expect(() => run(solo(h))).not.toThrow();
-    const split = structuredClone(t1);
-    if (o)
-      split.input[1]!.content = halves.map((text) => ({
-        type: 'input_text',
-        text,
-      }));
-    else
-      split.messages[0]!.content = halves.map((text) => ({
-        type: 'text',
-        text,
-      }));
-    expectRedactedWire(run(split).wire);
-    // When the span leaves text on both sides, only the matched span is
-    // replaced: the surrounding context survives in order.
-    const contextual = structuredClone(t1);
-    const withContext = ['before ' + halves[0]!, halves[1] + ' after'];
-    if (o)
-      contextual.input[1]!.content = withContext.map((text) => ({
-        type: 'input_text',
-        text,
-      }));
-    else
-      contextual.messages[0]!.content = withContext.map((text) => ({
-        type: 'text',
-        text,
-      }));
-    const contextualWire = run(contextual).wire;
-    const contextualBlocks = (
+    const begin = '-----BEGIN ' + 'TEST PRIVATE KEY' + '-----';
+    const end = '-----END ' + 'TEST PRIVATE KEY' + '-----';
+    const payload = 'cGF5bG9hZCBwYXlsb2Fk';
+    const armor = [begin, payload, end].join('\n');
+    const body = structuredClone(t1);
+    const text = 'before\n' + armor + '\nafter';
+    if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
+    else body.messages[0]!.content[0]!.text = text;
+    const { wire } = run(body);
+    const forwarded = (
       o
-        ? (contextualWire as { input: FixtureItem[] }).input[1]!.content
-        : (contextualWire as { messages: FixtureMessage[] }).messages[0]!.content
+        ? ((wire as { input: FixtureItem[] }).input[1]!.content as FixtureItem[])[0]!.text
+        : (wire as { messages: FixtureMessage[] }).messages[0]!.content[0]!.text
+    )!;
+    expect(forwarded).toBe('before\n' + PLACEHOLDER + '\nafter');
+    expect(forwarded).not.toContain(payload);
+    expect(forwarded).not.toContain('END TEST');
+    expectRedactedWire(wire);
+    const split = structuredClone(t1);
+    const halves = ['before\n' + begin + '\npay', 'load\n' + end + '\nafter'];
+    if (o) split.input[1]!.content = halves.map((part) => ({ type: 'input_text', text: part }));
+    else split.messages[0]!.content = halves.map((part) => ({ type: 'text', text: part }));
+    const splitWire = run(split).wire;
+    const splitBlocks = (
+      o
+        ? (splitWire as { input: FixtureItem[] }).input[1]!.content
+        : (splitWire as { messages: FixtureMessage[] }).messages[0]!.content
     ) as FixtureItem[];
-    expect(contextualBlocks.map((b) => b.text).join('')).toBe(
-      'before ' + PLACEHOLDER + ' after',
-    );
-    // The same split inside a tool_result content array or a
-    // function_call_output output array is redacted identically.
-    const splitResult = structuredClone(t2);
-    if (o)
-      splitResult.input.at(-1)!.output = halves.map((text) => ({
-        type: 'input_text',
-        text,
-      }));
-    else
-      splitResult.messages.at(-1)!.content[0]!.content = halves.map((text) => ({
-        type: 'text',
-        text,
-      }));
-    expectRedactedWire(run(splitResult).wire);
+    expect(splitBlocks.map((b) => b.text)).toEqual(['before\n' + PLACEHOLDER, '\nafter']);
+    const missing = structuredClone(t1);
+    if (o) (missing.input[1]!.content as FixtureItem[])[0]!.text = [begin, payload].join('\n');
+    else missing.messages[0]!.content[0]!.text = [begin, payload].join('\n');
+    expect(() => run(missing)).toThrow(UnapprovedContext);
   });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(
+    route + ' agentic scan decides matches on the NFKC form and redacts the original span',
+    async () => {
+      const o = route === 'responses';
+      const t1 = await turn(route, 1);
+      const fullwidth = 'Ｂｅａｒｅｒ ' + 'ｘ'.repeat(24);
+      const body = structuredClone(t1);
+      if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = 'before ' + fullwidth + ' after';
+      else body.messages[0]!.content[0]!.text = 'before ' + fullwidth + ' after';
+      const { wire } = agenticBody(route, body, ['approved-project']);
+      const forwarded = (
+        o
+          ? ((wire as { input: FixtureItem[] }).input[1]!.content as FixtureItem[])[0]!.text
+          : (wire as { messages: FixtureMessage[] }).messages[0]!.content[0]!.text
+      )!;
+      expect(forwarded).toBe('before ' + PLACEHOLDER + ' after');
+      expectRedactedWire(wire);
+    },
+  );
 }
 
 test('prepare re-measures the wire cap after upstream model substitution', async () => {
@@ -1259,48 +1442,21 @@ test('messages agentic forwards replayed redacted thinking byte-identical', asyn
   expect(JSON.stringify(wire)).toContain(fakeRedactedData);
 });
 
-test('messages agentic forwards secret-looking opaque replay bytes untouched', async () => {
+test('messages agentic refuses secret-shaped opaque replay bytes before reservation', async () => {
   const t4 = await editTurn('messages', 4);
   const opaque = 'sk-' + 's'.repeat(20);
   const signed = structuredClone(t4);
   signed.messages[5]!.content[0]!.signature = opaque;
-  const signedLog = redactionLog();
-  try {
-    const { wire } = agenticBody('messages', signed, ['approved-project']);
-    const block = messagesOf(wire)[5]!.content[0]!;
-    expect(block.thinking).toBe('');
-    expect(block.signature).toBe(opaque);
-    expect(signedLog.lines()).toEqual([]);
-  } finally {
-    signedLog.restore();
-  }
+  expect(() => agenticBody('messages', signed, ['approved-project'])).toThrow(UnapprovedContext);
   const redacted = structuredClone(t4);
   redacted.messages[5]!.content[0] = { type: 'redacted_thinking', data: opaque };
-  const opaqueLog = redactionLog();
-  try {
-    const { wire } = agenticBody('messages', redacted, ['approved-project']);
-    expect(messagesOf(wire)[5]!.content[0]!.data).toBe(opaque);
-    expect(opaqueLog.lines()).toEqual([]);
-  } finally {
-    opaqueLog.restore();
-  }
+  expect(() => agenticBody('messages', redacted, ['approved-project'])).toThrow(UnapprovedContext);
 });
 
-test('messages agentic redacts thinking text while keeping the opaque signature untouched', async () => {
-  const opaque = 'sk-' + 's'.repeat(20);
+test('messages agentic refuses credential-shaped thinking text before reservation', async () => {
   const body = structuredClone(await editTurn('messages', 4));
   body.messages[5]!.content[0]!.thinking = 'plan ' + 'Bearer ' + 'x'.repeat(24);
-  body.messages[5]!.content[0]!.signature = opaque;
-  const log = redactionLog();
-  try {
-    const { wire } = agenticBody('messages', body, ['approved-project']);
-    const block = messagesOf(wire)[5]!.content[0]!;
-    expect(block.thinking).toBe('plan ' + PLACEHOLDER);
-    expect(block.signature).toBe(opaque);
-    expect(log.lines()).toEqual(['agentic redacted 1 matches']);
-  } finally {
-    log.restore();
-  }
+  expect(() => agenticBody('messages', body, ['approved-project'])).toThrow(UnapprovedContext);
 });
 
 test('messages agentic thinking blocks fail closed outside the shape Pi replays', async () => {
@@ -1351,18 +1507,52 @@ test('messages agentic thinking blocks fail closed outside the shape Pi replays'
   expect(() => run(unknown)).toThrow();
 });
 
-test('messages agentic forwards a thinking-only assistant message', async () => {
-  const body = structuredClone(await editTurn('messages', 1));
+test('messages agentic admits replayed thinking only first and ahead of tool use', async () => {
+  const t1 = await editTurn('messages', 1);
+  const t4 = await editTurn('messages', 4);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
   const thinking = { type: 'thinking', thinking: '', signature: fakeThinkingSignature };
-  body.messages.push(
-    {
-      role: 'assistant',
-      content: [thinking],
-    },
-    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
-  );
-  const { wire } = agenticBody('messages', body, ['approved-project']);
-  expect(JSON.stringify(messagesOf(wire).at(-2)!.content[0])).toBe(JSON.stringify(thinking));
+  const redacted = { type: 'redacted_thinking', data: fakeRedactedData };
+  const expectShapeRefusal = (body: unknown) => {
+    let error: unknown;
+    try {
+      run(body);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
+  };
+  // A thinking-only assistant turn has no tool_use for the replayed block to
+  // precede, even though the surrounding conversation otherwise alternates.
+  for (const block of [thinking, redacted]) {
+    const alone = structuredClone(t1);
+    alone.messages.push(
+      { role: 'assistant', content: [block] },
+      { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+    );
+    expectShapeRefusal(alone);
+  }
+  // Moving the block behind ordinary assistant text is outside the replayed
+  // shape even when the tool calls and results remain paired.
+  const behindText = structuredClone(t4);
+  const content = behindText.messages[5]!.content;
+  content.splice(0, 1, { type: 'text', text: 'working' }, content[0]!);
+  expectShapeRefusal(behindText);
+  const redactedBehindText = structuredClone(t4);
+  redactedBehindText.messages[5]!.content[0] = redacted;
+  const moved = redactedBehindText.messages[5]!.content;
+  moved.splice(0, 1, { type: 'text', text: 'working' }, moved[0]!);
+  expectShapeRefusal(redactedBehindText);
+  // Text inside or after the tool-call run is outside the replay shape even
+  // when the block itself remains first.
+  const interleaved = structuredClone(t4);
+  interleaved.messages[5]!.content.splice(1, 0, { type: 'text', text: 'working' });
+  expectShapeRefusal(interleaved);
+  const trailing = structuredClone(t4);
+  trailing.messages[5]!.content.push({ type: 'text', text: 'working' });
+  expectShapeRefusal(trailing);
+  expect(() => run(t4)).not.toThrow();
 });
 
 test('messages agentic redacts credentials across the thinking edit loop', async () => {

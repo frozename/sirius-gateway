@@ -53,7 +53,7 @@ export class UnapprovedContext extends Error {
 export function scopedBody(route: 'responses' | 'messages', raw: unknown, projects: string[]) {
   const body = route === 'responses' ? openai.parse(raw) : anthropic.parse(raw);
   const text = ('input' in body ? body.input[1] : body.messages[0]).content[0].text;
-  if (!projects.includes(body.project) || SECRET.test(text)) throw new UnapprovedContext();
+  if (!projects.includes(body.project) || credentialShaped(text)) throw new UnapprovedContext();
   const system =
     'Use only the explicit engineering task. Return the requested result as text. No tool access. Never claim to have executed tests or edited files.';
   const { project, ...wire } = body;
@@ -225,25 +225,49 @@ function validSchema(node: unknown, depth = 0, root: unknown = node): boolean {
   return true;
 }
 const token = '[A-Za-z0-9_-]';
+// These fields are opaque upstream echo values rather than redactable message
+// content. Scan them inside the grammar so a credential-shaped value that
+// also violates the grammar is still a policy refusal, not a shape refusal.
+function refuseCredentialShaped(value: string) {
+  if (credentialShaped(value)) throw new UnapprovedContext();
+}
 // Anthropic documents custom tool names as 1-128 characters of letters,
 // digits, underscores and hyphens (SDK tool documentation).
-const anthropicToolName = z.string().regex(new RegExp('^' + token + '{1,128}$'));
+const anthropicToolName = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,128}$'))
+  .superRefine(refuseCredentialShaped);
 // pi-ai normalizes tool ids to this grammar and cites Anthropic's documented
 // 64-character maximum; both bounds come from that cited requirement.
-const anthropicId = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+const anthropicId = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,64}$'))
+  .superRefine(refuseCredentialShaped);
 // Chosen fail-closed assumption (unconfirmed upstream): the OpenAI Responses
 // SDK publishes no charset or length bound for function tool names or for
 // opaque call ids, so the 64-character id ceiling and token charset apply to
 // both.
-const openaiToken = z.string().regex(new RegExp('^' + token + '{1,64}$'));
+const openaiToken = z
+  .string()
+  .regex(new RegExp('^' + token + '{1,64}$'))
+  .superRefine(refuseCredentialShaped);
 // pi-ai drops replayed item ids that do not match the item kind -
 // function_call ids are fc_* and message ids msg_* - so the prefixes are
 // confirmed by the client; the 64-character total ceiling stays an assumption.
-const openaiCallItemId = z.string().regex(new RegExp('^fc_' + token + '{1,61}$'));
-const openaiMessageItemId = z.string().regex(new RegExp('^msg_' + token + '{1,61}$'));
+const openaiCallItemId = z
+  .string()
+  .regex(new RegExp('^fc_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped);
+const openaiMessageItemId = z
+  .string()
+  .regex(new RegExp('^msg_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped);
 // Reasoning item ids are rs_* in deployed-client traffic; the same 64-character
 // ceiling applies.
-const openaiReasoningItemId = z.string().regex(new RegExp('^rs_' + token + '{1,61}$'));
+const openaiReasoningItemId = z
+  .string()
+  .regex(new RegExp('^rs_' + token + '{1,61}$'))
+  .superRefine(refuseCredentialShaped);
 // The OpenAI upstream returns a reasoning output item even when Pi's thinking
 // level is off, and Pi replays that item verbatim (store false, so it is
 // stateless) ahead of the assistant output it preceded. Only that replayed
@@ -264,6 +288,86 @@ const reasoningItem = z.strictObject({
   content: z.array(reasoningPart('reasoning_text')).max(32).optional(),
   encrypted_content: z.string().min(1).max(MAX_ENCRYPTED_REASONING).optional(),
 });
+// JSON.parse silently collapses repeated object keys, so a first copy of a
+// key can hide underneath a later safe copy in the decoded scan. The input is
+// already known to be valid JSON here; this walker only tracks decoded object
+// keys, including unicode-escaped spellings. Nesting beyond the redaction
+// depth cap is left to the redactor, which already fails closed there.
+function duplicateJsonKeys(source: string): boolean {
+  let index = 0;
+  const at = () => source[index] ?? '';
+  const whitespace = () => {
+    while (at() === ' ' || at() === '\t' || at() === '\n' || at() === '\r') index++;
+  };
+  const stringEnd = (start: number) => {
+    let end = start + 1;
+    while (end < source.length) {
+      const ch = source[end];
+      if (ch === '\\') end += 2;
+      else if (ch === '"') return end + 1;
+      else end++;
+    }
+    return end;
+  };
+  const scanValue = (depth: number): boolean => {
+    if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) return false;
+    whitespace();
+    if (at() === '"') {
+      index = stringEnd(index);
+      return false;
+    }
+    if (at() === '{') {
+      index++;
+      whitespace();
+      const keys = new Set<string>();
+      let duplicate = false;
+      if (at() === '}') {
+        index++;
+        return false;
+      }
+      for (;;) {
+        whitespace();
+        const end = stringEnd(index);
+        const key = JSON.parse(source.slice(index, end)) as string;
+        if (keys.has(key)) duplicate = true;
+        else keys.add(key);
+        index = end;
+        whitespace();
+        index++;
+        if (scanValue(depth + 1)) duplicate = true;
+        whitespace();
+        if (at() === '}') {
+          index++;
+          break;
+        }
+        index++;
+      }
+      return duplicate;
+    }
+    if (at() === '[') {
+      index++;
+      whitespace();
+      let duplicate = false;
+      if (at() === ']') {
+        index++;
+        return false;
+      }
+      for (;;) {
+        if (scanValue(depth + 1)) duplicate = true;
+        whitespace();
+        if (at() === ']') {
+          index++;
+          break;
+        }
+        index++;
+      }
+      return duplicate;
+    }
+    while (index < source.length && at() !== ',' && at() !== ']' && at() !== '}') index++;
+    return false;
+  };
+  return scanValue(0);
+}
 // Pi replays arguments as JSON.stringify of the parsed tool input, so a
 // replayed call always carries a non-empty JSON object; an empty string,
 // a scalar or an array never appears in captured Pi traffic and is refused
@@ -275,17 +379,23 @@ const jsonArguments = z
   .refine((value) => {
     try {
       const parsed: unknown = JSON.parse(value);
-      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+      return (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        !duplicateJsonKeys(value)
+      );
     } catch {
       return false;
     }
   }, 'arguments must be a JSON object');
 // Anthropic can return a thinking block even when the request never enabled
 // thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
-// Only that replayed shape is admitted. The opaque signature/data is bounded
-// only to limit parsing work: it is upstream-signed model output, verified
-// upstream rather than client content, so it is never scanned or redacted
-// (base64 false positives) but still counts toward the wire cap.
+// Only that replayed shape is admitted. The thinking text, signature and
+// redacted data are bounded to limit parsing work and scan-checked without
+// mutation: changing signed text breaks replay verification, and the opaque
+// values cannot be redacted without corrupting them. A credential-shaped
+// match is therefore a policy refusal; a clean block is forwarded untouched.
 const MAX_THINKING_OPAQUE = 131072;
 const thinkingBlock = z.strictObject({
   type: z.literal('thinking'),
@@ -393,6 +503,19 @@ const anthropicAgentic = z
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
+      if (msg.role === 'assistant') {
+        // Anthropic replays a signed thinking prefix only immediately ahead
+        // of the tool calls whose reasoning it signed. A thinking block in
+        // any other position is not a shape Pi can prove it replayed.
+        const toolUseRun =
+          msg.content.length > 1 && msg.content.slice(1).every((b) => b.type === 'tool_use');
+        for (const [position, b] of msg.content.entries())
+          if (
+            (b.type === 'thinking' || b.type === 'redacted_thinking') &&
+            (position !== 0 || !toolUseRun)
+          )
+            ctx.addIssue({ code: 'custom', message: 'thinking placement' });
+      }
       // Exactly one call and one result per id: duplicates are refused here,
       // not forwarded. (Set.add returns the set, so dedupe with has/add.)
       for (const b of msg.content) {
@@ -614,19 +737,123 @@ const openaiAgentic = z
 const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
 const REDACTED_CREDENTIAL = '[REDACTED:credential]';
 const secretGlobal = () => new RegExp(SECRET.source, 'gi');
+type Span = { start: number; end: number };
 type Redaction = {
   count: number;
   opaque: WeakSet<object>;
   calls: WeakSet<object>;
 };
-function redactString(value: string, state: Redaction) {
-  let matches = 0;
-  const text = value.replace(secretGlobal(), () => {
-    matches++;
-    return REDACTED_CREDENTIAL;
+type TextSlot = {
+  read: () => string;
+  write: (text: string) => void;
+};
+function mergeSpans(spans: Span[]) {
+  const ordered = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Span[] = [];
+  for (const span of ordered) {
+    const last = merged.at(-1);
+    if (last && span.start < last.end) last.end = Math.max(last.end, span.end);
+    else merged.push({ ...span });
+  }
+  return merged;
+}
+// A BEGIN marker redacts the complete armor transport object, not merely the
+// marker line: leaving the payload or END line behind would still replay the
+// credential material the marker announced. A missing or mismatched END line
+// is unredactable and therefore a policy refusal.
+function armorEnd(text: string, start: number) {
+  const firstBreak = text.indexOf('\n', start);
+  const beginEnd = firstBreak === -1 ? text.length : firstBreak;
+  const beginLine = text.slice(start, beginEnd).replace(/\r$/, '');
+  const begin = /^-----BEGIN ([^\n\r]*?PRIVATE KEY)-----/i.exec(beginLine);
+  if (!begin || firstBreak === -1) throw new UnapprovedContext();
+  const wanted = '-----END ' + begin[1] + '-----';
+  const endPattern = new RegExp(wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  let position = firstBreak + 1;
+  while (position <= text.length) {
+    const newline = text.indexOf('\n', position);
+    const end = newline === -1 ? text.length : newline;
+    const line = text.slice(position, end).replace(/\r$/, '');
+    const marker = endPattern.exec(line);
+    if (marker) return position + marker.index + marker[0].length;
+    if (newline === -1) break;
+    position = newline + 1;
+  }
+  throw new UnapprovedContext();
+}
+function scanFormSpans(text: string) {
+  const spans: Span[] = [];
+  const scan = secretGlobal();
+  for (;;) {
+    const match = scan.exec(text);
+    if (!match) break;
+    if (match[0].length === 0) {
+      scan.lastIndex++;
+      continue;
+    }
+    let end = match.index + match[0].length;
+    if (/^-----begin /i.test(match[0])) {
+      end = armorEnd(text, match.index);
+      scan.lastIndex = end;
+    }
+    spans.push({ start: match.index, end });
+  }
+  return mergeSpans(spans);
+}
+// NFKC is a scan form, never the forwarded form. When normalization preserves
+// a one-to-one UTF-16 unit provenance map, matches are mapped back and the
+// original span is replaced; when canonical reordering makes that provenance
+// ambiguous, a normalized match fails closed instead of being approximated.
+function normalizedScanForm(text: string) {
+  const normalized = text.normalize('NFKC');
+  const source: [number, number][] = [];
+  let pieces = '';
+  for (let index = 0; index < text.length;) {
+    const glyph = String.fromCodePoint(text.codePointAt(index)!);
+    const width = glyph.length;
+    const part = glyph.normalize('NFKC');
+    pieces += part;
+    for (let i = 0; i < part.length; i++) source.push([index, index + width]);
+    index += width;
+  }
+  return { text: normalized, source: pieces === normalized ? source : undefined };
+}
+function scanSecretSpans(value: string): Span[] {
+  const form = normalizedScanForm(value);
+  const spans = scanFormSpans(form.text);
+  if (!form.source) {
+    if (spans.length && form.text !== value) throw new UnapprovedContext();
+    return spans;
+  }
+  if (form.text === value) return spans;
+  const mapped = spans.map(({ start, end }) => {
+    const first = form.source![start];
+    const last = form.source![end - 1];
+    if (!first || !last) throw new UnapprovedContext();
+    return { start: first[0], end: last[1] };
   });
-  state.count += matches;
-  return text;
+  return mergeSpans(mapped);
+}
+export function credentialShaped(value: string) {
+  try {
+    return scanSecretSpans(value).length > 0;
+  } catch {
+    return true;
+  }
+}
+function replaceSpans(value: string, spans: Span[]) {
+  let text = '';
+  let cursor = 0;
+  for (const span of spans) {
+    text += value.slice(cursor, span.start) + REDACTED_CREDENTIAL;
+    cursor = span.end;
+  }
+  return text + value.slice(cursor);
+}
+function redactString(value: string, state: Redaction) {
+  const spans = scanSecretSpans(value);
+  state.count += spans.length;
+  return spans.length ? replaceSpans(value, spans) : value;
 }
 function defineKey(target: Record<string, unknown>, key: string, value: unknown) {
   Object.defineProperty(target, key, {
@@ -636,64 +863,44 @@ function defineKey(target: Record<string, unknown>, key: string, value: unknown)
     configurable: true,
   });
 }
-function redactValue(value: unknown, state: Redaction, depth = 0): unknown {
-  if (typeof value === 'string') return redactString(value, state);
-  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, state, depth + 1));
-  if (value === null || typeof value !== 'object') return value;
-  const opaqueBlock = state.opaque.has(value);
-  const functionCall = state.calls.has(value);
-  const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    const redactedKey = redactString(key, state);
-    if (Object.hasOwn(out, redactedKey)) throw new UnapprovedContext();
-    let next: unknown;
-    if (opaqueBlock && (key === 'signature' || key === 'data')) next = child;
-    else if (functionCall && key === 'arguments' && typeof child === 'string') {
-      const before = state.count;
-      const decoded: unknown = JSON.parse(child);
-      const redacted = redactValue(decoded, state);
-      next = state.count === before ? child : JSON.stringify(redacted);
-    } else next = redactValue(child, state, depth + 1);
-    defineKey(out, redactedKey, next);
-  }
-  return out;
+function objectTextSlot(target: { text: string }): TextSlot {
+  return {
+    read: () => target.text,
+    write: (text) => {
+      target.text = text;
+    },
+  };
 }
-function redactJoinedRun(blocks: { text: string }[], state: Redaction) {
-  const joined = blocks.map((b) => b.text).join('');
-  const matches: [number, number][] = [];
-  const scan = secretGlobal();
-  for (let match = scan.exec(joined); match; match = scan.exec(joined)) {
-    matches.push([match.index, match.index + match[0].length]);
-    if (match[0].length === 0) scan.lastIndex++;
-  }
+function redactJoinedRun(slots: TextSlot[], state: Redaction) {
+  if (slots.length === 0) return;
+  const original = slots.map((slot) => slot.read());
+  const joined = original.join('');
+  const matches = scanSecretSpans(joined);
   if (matches.length === 0) return;
   state.count += matches.length;
   const starts: number[] = [];
   let offset = 0;
-  for (const block of blocks) {
+  for (const text of original) {
     starts.push(offset);
-    offset += block.text.length;
+    offset += text.length;
   }
-  const spans = matches.map(([start, end]) => {
+  const spans = matches.map(({ start, end }) => {
     const hit: number[] = [];
-    for (const [i, block] of blocks.entries()) {
-      const blockEnd = starts[i]! + block.text.length;
-      if (start < blockEnd && end > starts[i]!) hit.push(i);
+    for (const [i, text] of original.entries()) {
+      const slotEnd = starts[i]! + text.length;
+      if (start < slotEnd && end > starts[i]!) hit.push(i);
     }
     return { start, end, hit };
   });
-  type Span = (typeof spans)[number];
-  const groups: { spans: Span[]; hit: Set<number> }[] = [];
+  type JoinedSpan = (typeof spans)[number];
+  const groups: { spans: JoinedSpan[]; hit: Set<number> }[] = [];
   for (const span of spans) {
-    const merged: { spans: Span[]; hit: Set<number> } = {
+    const merged: { spans: JoinedSpan[]; hit: Set<number> } = {
       spans: [span],
       hit: new Set(span.hit),
     };
     for (;;) {
-      const index = groups.findIndex((group) =>
-        [...merged.hit].some((hit) => group.hit.has(hit)),
-      );
+      const index = groups.findIndex((group) => [...merged.hit].some((hit) => group.hit.has(hit)));
       if (index === -1) break;
       merged.spans.push(...groups[index]!.spans);
       for (const hit of groups[index]!.hit) merged.hit.add(hit);
@@ -701,11 +908,19 @@ function redactJoinedRun(blocks: { text: string }[], state: Redaction) {
     }
     groups.push(merged);
   }
-  const original = blocks.map((b) => b.text);
   for (const group of groups) {
     const hit = [...group.hit].sort((a, b) => a - b);
     let exact = false;
-    if (group.spans.length === 1 && hit.length === 2) {
+    if (hit.length === 1) {
+      const only = hit[0]!;
+      const base = starts[only]!;
+      const relative = group.spans.map(({ start, end }) => ({
+        start: start - base,
+        end: end - base,
+      }));
+      slots[only]!.write(replaceSpans(original[only]!, mergeSpans(relative)));
+      exact = true;
+    } else if (group.spans.length === 1 && hit.length === 2) {
       const { start, end } = group.spans[0]!;
       const first = hit[0]!;
       const second = hit[1]!;
@@ -716,19 +931,62 @@ function redactJoinedRun(blocks: { text: string }[], state: Redaction) {
         [prefix, REDACTED_CREDENTIAL + suffix],
       ])
         if (candidate.every((text) => text.length > 0 && text.trim().length > 0)) {
-          blocks[first]!.text = candidate[0]!;
-          blocks[second]!.text = candidate[1]!;
+          slots[first]!.write(candidate[0]!);
+          slots[second]!.write(candidate[1]!);
           exact = true;
           break;
         }
     }
     // Repartitioning a longer or multiply matched span can empty a block the
     // grammar forbids or move unrelated text across cache-visible boundaries.
-    // Wholesale replacement of only the affected blocks is the bounded
+    // Wholesale replacement of only the affected slots is the bounded
     // fallback; it can over-redact context but can never leave part of the
     // match on the wire.
-    if (!exact) for (const i of hit) blocks[i]!.text = REDACTED_CREDENTIAL;
+    if (!exact) for (const i of hit) slots[i]!.write(REDACTED_CREDENTIAL);
   }
+}
+function redactValue(value: unknown, state: Redaction, depth = 0): unknown {
+  if (typeof value === 'string') return redactString(value, state);
+  if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    let index = 0;
+    while (index < value.length) {
+      if (typeof value[index] !== 'string') {
+        out.push(redactValue(value[index], state, depth + 1));
+        index++;
+        continue;
+      }
+      let end = index + 1;
+      while (end < value.length && typeof value[end] === 'string') end++;
+      if (end === index + 1) out.push(redactString(value[index] as string, state));
+      else {
+        const boxes = value.slice(index, end).map((text) => ({ text: text as string }));
+        redactJoinedRun(boxes.map(objectTextSlot), state);
+        out.push(...boxes.map((box) => box.text));
+      }
+      index = end;
+    }
+    return out;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  const opaqueBlock = state.opaque.has(value);
+  const functionCall = state.calls.has(value);
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const redactedKey = redactString(key, state);
+    if (Object.hasOwn(out, redactedKey)) throw new UnapprovedContext();
+    let next: unknown;
+    if (opaqueBlock && (key === 'thinking' || key === 'signature' || key === 'data')) next = child;
+    else if (functionCall && key === 'arguments' && typeof child === 'string') {
+      const before = state.count;
+      const decoded: unknown = JSON.parse(child);
+      const redacted = redactValue(decoded, state);
+      next = state.count === before ? child : JSON.stringify(redacted);
+    } else next = redactValue(child, state, depth + 1);
+    defineKey(out, redactedKey, next);
+  }
+  return out;
 }
 // The cap bounds what actually travels on the agentic wire: UTF-8 bytes, not
 // UTF-16 code units. prepare() re-checks it after the upstream model id
@@ -743,6 +1001,34 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   let wire = parsedWire;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
   else wire.system[0].text = system;
+  const refuseCredential = (value: string | undefined) => {
+    if (value !== undefined && scanSecretSpans(value).length) throw new UnapprovedContext();
+  };
+  if ('input' in wire) {
+    for (const tool of wire.tools ?? []) refuseCredential(tool.name);
+    for (const item of wire.input) {
+      if (!('type' in item)) continue;
+      if (item.type === 'function_call') {
+        refuseCredential(item.id);
+        refuseCredential(item.call_id);
+        refuseCredential(item.name);
+      } else if (item.type === 'function_call_output') refuseCredential(item.call_id);
+      else if (item.type === 'message' || item.type === 'reasoning') refuseCredential(item.id);
+    }
+  } else {
+    for (const tool of wire.tools ?? []) refuseCredential(tool.name);
+    for (const msg of wire.messages)
+      for (const b of msg.content) {
+        if (b.type === 'tool_use') {
+          refuseCredential(b.id);
+          refuseCredential(b.name);
+        } else if (b.type === 'tool_result') refuseCredential(b.tool_use_id);
+        else if (b.type === 'thinking') {
+          refuseCredential(b.thinking);
+          refuseCredential(b.signature);
+        } else if (b.type === 'redacted_thinking') refuseCredential(b.data);
+      }
+  }
   // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
   // upstream pairs replayed function_call and message item ids with the
   // reasoning item that preceded them, so once any reasoning item is dropped
@@ -762,9 +1048,11 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   // kit carries no separate redaction knob, so redaction is fixed here.
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so function_call arguments are redacted after decoding
-  // and then re-serialized. A credential can also be split across adjacent
-  // text blocks of one message or tool_result, so each maximal run is scanned
-  // as a single string after the per-string pass.
+  // and then re-serialized. Textual sibling blocks are scanned as joined runs
+  // before the per-value pass, and consecutive strings inside an array are
+  // scanned as one joined run rather than independently, so a split match
+  // cannot slip through a boundary and a split key armor can still be removed
+  // as one object.
   const redaction: Redaction = { count: 0, opaque: new WeakSet(), calls: new WeakSet() };
   if ('input' in wire) {
     for (const item of wire.input)
@@ -774,32 +1062,45 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
       for (const b of msg.content)
         if (b.type === 'thinking' || b.type === 'redacted_thinking') redaction.opaque.add(b);
   }
-  wire = redactValue(wire, redaction) as typeof wire;
-  const runs: { text: string }[][] = [];
+  const runs: TextSlot[][] = [];
   if ('input' in wire)
     for (const item of wire.input) {
-      if (!('type' in item) && Array.isArray(item.content)) runs.push(item.content);
-      else if ('type' in item && item.type === 'message') runs.push(item.content);
+      if (!('type' in item) && Array.isArray(item.content))
+        runs.push(item.content.map(objectTextSlot));
+      else if ('type' in item && item.type === 'message')
+        runs.push(item.content.map(objectTextSlot));
       else if ('type' in item && item.type === 'function_call_output' && Array.isArray(item.output))
-        runs.push(item.output);
+        runs.push(item.output.map(objectTextSlot));
     }
   else
     for (const msg of wire.messages) {
-      let run: { text: string }[] = [];
+      let run: TextSlot[] = [];
+      const flush = () => {
+        if (run.length) runs.push(run);
+        run = [];
+      };
       for (const b of msg.content) {
         if (b.type === 'text') {
-          run.push(b);
+          run.push(objectTextSlot(b));
           continue;
         }
-        if (run.length) {
-          runs.push(run);
-          run = [];
+        if (b.type === 'tool_result') {
+          if (typeof b.content === 'string')
+            run.push({
+              read: () => b.content as string,
+              write: (text) => {
+                b.content = text;
+              },
+            });
+          else for (const part of b.content) run.push(objectTextSlot(part));
+          continue;
         }
-        if (b.type === 'tool_result' && Array.isArray(b.content)) runs.push(b.content);
+        flush();
       }
-      if (run.length) runs.push(run);
+      flush();
     }
   for (const run of runs) redactJoinedRun(run, redaction);
+  wire = redactValue(wire, redaction) as typeof wire;
   if (route === 'responses') openaiAgentic.parse({ ...wire, project });
   else anthropicAgentic.parse({ ...wire, project });
   if (Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES)

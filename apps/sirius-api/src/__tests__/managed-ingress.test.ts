@@ -945,6 +945,32 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
     delete oNoParams.tools[0].parameters;
     const oBadSchema = structuredClone(o1);
     oBadSchema.tools[0].parameters = { type: 'object', required: 'path' };
+    const credential = 'sk-' + 'a'.repeat(20);
+    const credentialToolA = structuredClone(m1);
+    credentialToolA.tools[0].name = credential;
+    const credentialToolO = structuredClone(o1);
+    credentialToolO.tools[0].name = credential;
+    const invalidCredentialToolA = structuredClone(m1);
+    invalidCredentialToolA.tools[0].name = 'Bearer ' + 'x'.repeat(24);
+    const withThinking = (block: Record<string, string>) => {
+      const body = structuredClone(m2);
+      body.messages[1].content.unshift(block);
+      return body;
+    };
+    const credentialSignature = withThinking({
+      type: 'thinking',
+      thinking: '',
+      signature: credential,
+    });
+    const credentialOpaque = withThinking({ type: 'redacted_thinking', data: credential });
+    const credentialThinkingText = withThinking({
+      type: 'thinking',
+      thinking: 'plan ' + 'Bearer ' + 'x'.repeat(24),
+      signature: 'valid-replay',
+    });
+    const begin = '-----BEGIN ' + 'TEST PRIVATE KEY' + '-----';
+    const missingArmor = structuredClone(m1);
+    missingArmor.messages[0].content[0].text += '\n' + begin + '\ncGF5bG9hZA';
     for (const [route, body, auth, status, code] of [
       ['messages', breakpoints, agentA, 422, 'unsupported_request'],
       ['messages', noToolsLoop, agentA, 422, 'unsupported_request'],
@@ -957,6 +983,13 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
       ['responses', oUndeclared, agentO, 422, 'unsupported_request'],
       ['responses', oNoParams, agentO, 422, 'unsupported_request'],
       ['responses', oBadSchema, agentO, 422, 'unsupported_request'],
+      ['messages', credentialToolA, agentA, 403, 'unapproved_input'],
+      ['responses', credentialToolO, agentO, 403, 'unapproved_input'],
+      ['messages', invalidCredentialToolA, agentA, 403, 'unapproved_input'],
+      ['messages', credentialSignature, agentA, 403, 'unapproved_input'],
+      ['messages', credentialOpaque, agentA, 403, 'unapproved_input'],
+      ['messages', credentialThinkingText, agentA, 403, 'unapproved_input'],
+      ['messages', missingArmor, agentA, 403, 'unapproved_input'],
     ] as const) {
       const res = await send(route, body, auth);
       expect(res.statusCode).toBe(status);
@@ -967,6 +1000,7 @@ test('agentic admission refuses upstream-400 shapes before any reservation', asy
       const audit = auditOf(db, pool);
       expect(audit.openAttempts).toBe(0);
       expect(audit.heldNanos).toBe('0');
+      expect(audit.spentNanos).toBe('0');
     }
     // The untampered fixtures still pass admission end to end.
     expect((await send('messages', m2, agentA)).statusCode).toBe(200);
