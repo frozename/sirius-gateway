@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import { hash, identifier, Ledger, grantSchema, nanos } from '@sirius/policy/credits/ledger';
 import { approvedBody, digest, ledgerPath, loadIncluded } from './config';
-import { parseSimpleAmount, SimpleStore, simplePath } from './simple';
+import { formatSimpleUsd, parseSimpleAmount, SimpleStore, simplePath } from './simple';
 
 function simpleAdmin(args: string[]) {
   const [sub, pool, amount, ...extra] = args;
@@ -28,7 +28,16 @@ function simpleAdmin(args: string[]) {
     else if (sub === 'add') db.addCap(target!, value!);
     else if (sub === 'pause') db.setPaused(target!, true);
     else if (sub === 'resume') db.setPaused(target!, false);
-    if (target) return db.status(target);
+    if (target) {
+      const status = db.status(target);
+      if ((sub === 'set-cap' || sub === 'add') && value !== undefined)
+        return {
+          ...status,
+          amountNanos: value,
+          amountUsd: formatSimpleUsd(value),
+        };
+      return status;
+    }
     return pools.map((id) => db.status(id));
   } finally {
     db.close();

@@ -74,7 +74,12 @@ function scopedAnthropicBody() {
     stream: true,
     max_tokens: 1024,
     system: [{ type: 'text', text: 'client system text' }],
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'do the conservative task' }] }],
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'do the conservative task' }],
+      },
+    ],
   };
 }
 
@@ -92,7 +97,11 @@ function successfulStream() {
           sse([
             {
               type: 'response.created',
-              response: { id: 'r-simple', status: 'in_progress', model: 'gpt-6-luna' },
+              response: {
+                id: 'r-simple',
+                status: 'in_progress',
+                model: 'gpt-6-luna',
+              },
             },
             {
               type: 'response.completed',
@@ -165,7 +174,10 @@ async function scenario(options: { maxOutput?: number; mixed?: boolean } = {}) {
   let responder: () => Response | Promise<Response> = () => successfulStream();
   Object.assign(service, {
     send: async (url: string, init: RequestInit) => {
-      calls.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+      calls.push({
+        url,
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+      });
       return responder();
     },
   });
@@ -196,7 +208,7 @@ async function scenario(options: { maxOutput?: number; mixed?: boolean } = {}) {
 }
 
 function simpleStatus(dir: string) {
-  const db = new SimpleStore(dir + '/simple.db');
+  const db = new SimpleStore(dir + '/simple.db', { recover: false });
   try {
     return db.status('simple-a');
   } finally {
@@ -208,7 +220,7 @@ test('a 400 upstream releases the reservation, stays serving and never opens the
   const state = await scenario();
   const spy = spyOn(console, 'error').mockImplementation(() => {});
   try {
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
     state.respondWith(() =>
@@ -229,7 +241,11 @@ test('a 400 upstream releases the reservation, stays serving and never opens the
     expect(simpleStatus(state.dir).spentNanos).toBe('0');
     expect(simpleStatus(state.dir).events[0]).toMatchObject({
       action: 'release',
-      detail: { reason: 'upstream_status', status: 400, errorType: 'invalid_request' },
+      detail: {
+        reason: 'upstream_status',
+        status: 400,
+        errorType: 'invalid_request',
+      },
     });
 
     state.respondWith(() => successfulStream());
@@ -267,7 +283,11 @@ test('a cut stream charges the reservation once and the next call still works', 
                 sse([
                   {
                     type: 'response.created',
-                    response: { id: 'r-cut', status: 'in_progress', model: 'gpt-6-luna' },
+                    response: {
+                      id: 'r-cut',
+                      status: 'in_progress',
+                      model: 'gpt-6-luna',
+                    },
                   },
                 ]),
               );
@@ -313,16 +333,20 @@ test('cap and pause refuse before transport and resume restores service', async 
     expect(capped.json().error.code).toBe('pool_cap_reached');
     expect(state.calls).toHaveLength(0);
 
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
-    expect(admin(['simple', 'pause', 'simple-a'])).toMatchObject({ paused: true });
+    expect(admin(['simple', 'pause', 'simple-a'])).toMatchObject({
+      paused: true,
+    });
     const paused = await state.send('responses', requestBody());
     expect(paused.statusCode).toBe(503);
     expect(paused.json().error.code).toBe('pool_paused');
     expect(state.calls).toHaveLength(0);
 
-    expect(admin(['simple', 'resume', 'simple-a'])).toMatchObject({ paused: false });
+    expect(admin(['simple', 'resume', 'simple-a'])).toMatchObject({
+      paused: false,
+    });
     const resumed = await state.send('responses', requestBody());
     expect(resumed.statusCode).toBe(200);
     expect(state.calls).toHaveLength(1);
@@ -334,7 +358,7 @@ test('cap and pause refuse before transport and resume restores service', async 
 test('raising maxOutput to 16384 applies on reload without a manifest or generation change', async () => {
   const state = await scenario();
   try {
-    expect(admin(['simple', 'set-cap', 'simple-a', '2.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '2.00usd'])).toMatchObject({
       capNanos: '2000000000',
     });
     const before = loadIncluded();
@@ -369,10 +393,11 @@ test('raising maxOutput to 16384 applies on reload without a manifest or generat
   }
 });
 
-test('an aborted stuck stream releases the only pool slot', async () => {
+test('an aborted accepted stream charges the estimate before freeing the only pool slot', async () => {
   const state = await scenario();
   try {
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    const estimate = bound('gpt-6-luna', 1024);
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
     let hung = true;
@@ -381,7 +406,7 @@ test('an aborted stuck stream releases the only pool slot', async () => {
         ? new Response(
             new ReadableStream<Uint8Array>({
               start() {
-                // Deliberately never produces bytes; the caller-side abort is the release path.
+                // Deliberately never produces bytes; the caller-side abort is the cancellation path.
               },
             }),
             { headers: { 'content-type': 'text/event-stream' } },
@@ -419,7 +444,54 @@ test('an aborted stuck stream releases the only pool slot', async () => {
     expect(released.status).toBe(200);
     await released.arrayBuffer();
     expect(state.calls).toHaveLength(2);
-    expect(simpleStatus(state.dir).spentNanos).toBe(String(cost('gpt-6-luna', usage)));
+    expect(simpleStatus(state.dir).spentNanos).toBe(String(estimate + cost('gpt-6-luna', usage)));
+  } finally {
+    await state.cleanup();
+  }
+});
+
+test('client cancel after accepted headers before the first chunk charges the estimate', async () => {
+  const state = await scenario();
+  try {
+    const estimate = bound('gpt-6-luna', 1024);
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
+      capNanos: '1000000000',
+    });
+    let hung = true;
+    state.respondWith(() =>
+      hung
+        ? new Response(
+            new ReadableStream<Uint8Array>({
+              start() {},
+            }),
+            { headers: { 'content-type': 'text/event-stream' } },
+          )
+        : successfulStream(),
+    );
+    const first = await state.service.handle(
+      'responses',
+      'simple-token',
+      requestBody(),
+      undefined,
+      new AbortController().signal,
+    );
+    expect(first.status).toBe(200);
+    await first.body!.cancel();
+    expect(simpleStatus(state.dir).spentNanos).toBe(String(estimate));
+    expect(
+      simpleStatus(state.dir).events.filter((event) => event.action === 'charge-estimate'),
+    ).toHaveLength(1);
+    hung = false;
+    const next = await state.service.handle(
+      'responses',
+      'simple-token',
+      requestBody(1024, 'after cancellation'),
+      undefined,
+      new AbortController().signal,
+    );
+    expect(next.status).toBe(200);
+    await next.arrayBuffer();
+    expect(simpleStatus(state.dir).spentNanos).toBe(String(estimate + cost('gpt-6-luna', usage)));
   } finally {
     await state.cleanup();
   }
@@ -429,7 +501,7 @@ test('client disconnect after stream bytes charges once and releases the slot', 
   const state = await scenario();
   try {
     const estimate = bound('gpt-6-luna', 1024);
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
     let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -458,7 +530,11 @@ test('client disconnect after stream bytes charges once and releases the slot', 
       sse([
         {
           type: 'response.created',
-          response: { id: 'r-disconnect', status: 'in_progress', model: 'gpt-6-luna' },
+          response: {
+            id: 'r-disconnect',
+            status: 'in_progress',
+            model: 'gpt-6-luna',
+          },
         },
       ]),
     );
@@ -485,10 +561,102 @@ test('client disconnect after stream bytes charges once and releases the slot', 
   }
 });
 
+test('settlement writes retry through transient failures and then settle once', async () => {
+  const state = await scenario();
+  const original = SimpleStore.prototype.settleReservation;
+  let calls = 0;
+  SimpleStore.prototype.settleReservation = function (
+    this: SimpleStore,
+    ...args: Parameters<SimpleStore['settleReservation']>
+  ) {
+    calls += 1;
+    if (calls < 3) throw Error('forced transient settlement failure');
+    return original.apply(this, args);
+  };
+  try {
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
+      capNanos: '1000000000',
+    });
+    state.respondWith(() => successfulStream());
+    const response = await state.service.handle(
+      'responses',
+      'simple-token',
+      requestBody(),
+      undefined,
+      new AbortController().signal,
+    );
+    expect(response.status).toBe(200);
+    const body = await response.arrayBuffer();
+    expect(Buffer.from(body).toString()).toContain('response.completed');
+    expect(calls).toBe(3);
+    expect(simpleStatus(state.dir)).toMatchObject({
+      spentNanos: String(cost('gpt-6-luna', usage)),
+      heldNanos: '0',
+      openReservations: 0,
+    });
+  } finally {
+    SimpleStore.prototype.settleReservation = original;
+    await state.cleanup();
+  }
+});
+
+test('a permanent settlement write failure leaves the reservation open and the pool busy', async () => {
+  const state = await scenario();
+  const original = SimpleStore.prototype.settleReservation;
+  const errors = spyOn(console, 'error').mockImplementation(() => {});
+  SimpleStore.prototype.settleReservation = function () {
+    throw Error('forced permanent settlement failure');
+  };
+  try {
+    const estimate = bound('gpt-6-luna', 1024);
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
+      capNanos: '1000000000',
+    });
+    state.respondWith(() => successfulStream());
+    const response = await state.service.handle(
+      'responses',
+      'simple-token',
+      requestBody(),
+      undefined,
+      new AbortController().signal,
+    );
+    expect(response.status).toBe(200);
+    let streamError: unknown;
+    try {
+      await response.arrayBuffer();
+    } catch (error) {
+      streamError = error;
+    }
+    expect(streamError).toBeDefined();
+    expect(simpleStatus(state.dir)).toMatchObject({
+      spentNanos: '0',
+      heldNanos: String(estimate),
+      openReservations: 1,
+    });
+    const next = await state.service.handle(
+      'responses',
+      'simple-token',
+      requestBody(1024, 'must stay busy'),
+      undefined,
+      new AbortController().signal,
+    );
+    expect(next.status).toBe(409);
+    expect(((await next.json()) as { error: { code: string } }).error.code).toBe('pool_busy');
+    expect(state.calls).toHaveLength(1);
+    expect(
+      errors.mock.calls.some((call) => String(call[0]).includes('simple pool write failed')),
+    ).toBe(true);
+  } finally {
+    SimpleStore.prototype.settleReservation = original;
+    errors.mockRestore();
+    await state.cleanup();
+  }
+});
+
 test('a transport failure releases without charging and frees the slot', async () => {
   const state = await scenario();
   try {
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
     let fail = true;
@@ -525,7 +693,7 @@ test('a ledger-backed conservative pool keeps its hold behavior beside a simple 
   const state = await scenario({ mixed: true });
   const db = new Ledger(state.dir + '/ledger', true);
   try {
-    expect(admin(['simple', 'set-cap', 'simple-a', '1.00'])).toMatchObject({
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.00usd'])).toMatchObject({
       capNanos: '1000000000',
     });
     const config = loadIncluded();

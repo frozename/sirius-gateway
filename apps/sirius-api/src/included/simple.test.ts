@@ -1,10 +1,17 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { linkSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { bound, cost, rates } from '@sirius/policy/credits/pricing';
 import { admin } from './admin';
 import { digest, loadIncluded } from './config';
-import { parseSimpleAmount, SimpleStore } from './simple';
+import {
+  assertSimpleDatabaseLocation,
+  parseSimpleAmount,
+  SIMPLE_APPLICATION_ID,
+  SimpleStore,
+} from './simple';
 
 const inventory = `apiVersion: llamactl/v1
 kind: SiriusProviderList
@@ -55,15 +62,26 @@ function restoreEnv(old: NodeJS.ProcessEnv) {
   Object.assign(process.env, old);
 }
 
-test('simple amounts accept owner-facing USD and exact nanos without JSON', () => {
-  expect(parseSimpleAmount('1')).toBe('1');
-  expect(parseSimpleAmount('1.00')).toBe('1000000000');
-  expect(parseSimpleAmount('1usd')).toBe('1000000000');
-  expect(parseSimpleAmount('1.25')).toBe('1250000000');
-  expect(parseSimpleAmount('0.000000001')).toBe('1');
-  expect(parseSimpleAmount('2usd')).toBe('2000000000');
+test('simple amounts require an explicit owner-facing unit', () => {
+  expect(parseSimpleAmount('1nanos')).toBe('1');
+  expect(parseSimpleAmount('5usd')).toBe('5000000000');
+  expect(parseSimpleAmount('5.25usd')).toBe('5250000000');
+  expect(parseSimpleAmount('$5.25')).toBe('5250000000');
+  expect(parseSimpleAmount('0.000000001usd')).toBe('1');
   expect(parseSimpleAmount('250000000nanos')).toBe('250000000');
-  for (const raw of ['', 'x', '-1', '1e6', '0.0000000001', '1nano USD'])
+  for (const raw of [
+    '',
+    '1',
+    '1.00',
+    '0.5',
+    'x',
+    '-1usd',
+    '1e6usd',
+    '0.0000000001usd',
+    '1nano USD',
+    '$',
+    '$1.0000000001',
+  ])
     expect(() => parseSimpleAmount(raw)).toThrow();
 });
 
@@ -72,9 +90,14 @@ test('simple store persists cap arithmetic, pause state, events and owner-only f
   const file = dir + '/simple.db';
   try {
     const db = new SimpleStore(file);
-    db.setCap('simple-a', parseSimpleAmount('1.25'));
+    db.setCap('simple-a', parseSimpleAmount('1.25usd'));
     db.addCap('simple-a', '250000000');
-    db.charge('simple-a', 100n, 'settle', { actualNanos: '100' });
+    const admitted = db.admit('simple-a', 100n);
+    expect(admitted).toMatchObject({ accepted: true });
+    if (!admitted.accepted) throw Error('admission refused');
+    db.settleReservation(admitted.reservation.id, 100n, 'settle', {
+      actualNanos: '100',
+    });
     db.setPaused('simple-a', true);
     expect(db.status('simple-a')).toMatchObject({
       capNanos: '1500000000',
@@ -89,7 +112,11 @@ test('simple store persists cap arithmetic, pause state, events and owner-only f
     const reopened = new SimpleStore(file);
     try {
       const status = reopened.status('simple-a');
-      expect(status).toMatchObject({ capNanos: '1500000000', spentNanos: '100', paused: false });
+      expect(status).toMatchObject({
+        capNanos: '1500000000',
+        spentNanos: '100',
+        paused: false,
+      });
       expect(status.events.map((event) => event.action)).toEqual([
         'resume',
         'pause',
@@ -111,17 +138,26 @@ test('simple admin subcommands mutate and report the isolated pool', () => {
   const old = { ...process.env };
   try {
     configure(dir);
-    expect(admin(['simple', 'set-cap', 'simple-a', '1250000000'])).toMatchObject({
+    expect(() => admin(['simple', 'set-cap', 'simple-a', '1250000000'])).toThrow();
+    expect(admin(['simple', 'set-cap', 'simple-a', '1.25usd'])).toMatchObject({
+      amountNanos: '1250000000',
+      amountUsd: '1.25',
       capNanos: '1250000000',
       spentNanos: '0',
       remainingNanos: '1250000000',
       paused: false,
     });
-    expect(admin(['simple', 'add', 'simple-a', '250000000nanos'])).toMatchObject({
+    expect(admin(['simple', 'add', 'simple-a', '$0.25'])).toMatchObject({
+      amountNanos: '250000000',
+      amountUsd: '0.25',
       capNanos: '1500000000',
     });
-    expect(admin(['simple', 'pause', 'simple-a'])).toMatchObject({ paused: true });
-    expect(admin(['simple', 'resume', 'simple-a'])).toMatchObject({ paused: false });
+    expect(admin(['simple', 'pause', 'simple-a'])).toMatchObject({
+      paused: true,
+    });
+    expect(admin(['simple', 'resume', 'simple-a'])).toMatchObject({
+      paused: false,
+    });
     const status = admin(['simple', 'status', 'simple-a']) as {
       events: { action: string }[];
     };
@@ -145,7 +181,7 @@ test('simple admin CLI runs without stdin JSON and prints machine-readable statu
   const old = { ...process.env };
   try {
     configure(dir);
-    admin(['simple', 'set-cap', 'simple-a', '1.25']);
+    admin(['simple', 'set-cap', 'simple-a', '1.25usd']);
     const root = resolve(import.meta.dir, '../../../..');
     const result = Bun.spawnSync({
       cmd: ['bun', 'apps/sirius-api/src/included/admin.ts', 'simple', 'status', 'simple-a'],
@@ -166,6 +202,310 @@ test('simple admin CLI runs without stdin JSON and prints machine-readable statu
   } finally {
     restoreEnv(old);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simple admission persists intent, holds capacity and releases by reservation id', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-intent-');
+  const file = dir + '/simple.db';
+  try {
+    const db = new SimpleStore(file);
+    try {
+      db.setCap('simple-a', '1000000000');
+      const admitted = db.admit('simple-a', 250000000n);
+      expect(admitted).toMatchObject({ accepted: true });
+      if (!admitted.accepted) throw Error('admission refused');
+      expect(admitted.reservation).toMatchObject({
+        poolId: 'simple-a',
+        estimateNanos: '250000000',
+        state: 'open',
+      });
+      expect(db.status('simple-a')).toMatchObject({
+        spentNanos: '0',
+        heldNanos: '250000000',
+        openReservations: 1,
+      });
+      expect(db.admit('simple-a', 1n)).toEqual({
+        accepted: false,
+        reason: 'busy',
+      });
+      db.releaseReservation(admitted.reservation.id, {
+        reason: 'test-complete',
+      });
+      expect(db.reservation(admitted.reservation.id)).toMatchObject({
+        state: 'released',
+      });
+      expect(db.status('simple-a')).toMatchObject({
+        heldNanos: '0',
+        openReservations: 0,
+      });
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two simple stores on one database file cannot both admit the pool', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-shared-');
+  const file = dir + '/simple.db';
+  let one: SimpleStore | undefined;
+  let two: SimpleStore | undefined;
+  try {
+    one = new SimpleStore(file);
+    one.setCap('simple-a', '1000000000');
+    const first = one.admit('simple-a', 100000000n);
+    two = new SimpleStore(file);
+    const second = two.admit('simple-a', 100000000n);
+    expect(first.accepted).toBe(true);
+    expect(second).toEqual({ accepted: false, reason: 'busy' });
+    if (!first.accepted) throw Error('first admission refused');
+    two.releaseReservation(first.reservation.id, { reason: 'test-complete' });
+    expect(two.admit('simple-a', 100000000n).accepted).toBe(true);
+  } finally {
+    two?.close();
+    one?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a live process holding a reservation blocks another process without being recovered', async () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-process-');
+  const file = dir + '/simple.db';
+  const src = `
+import {SimpleStore} from './apps/sirius-api/src/included/simple';
+const db=new SimpleStore(process.env.DB,{recover:false});
+const admitted=db.admit('simple-a',100000000n);
+if(!admitted.accepted) throw Error('child admission refused');
+console.log('ready');
+setInterval(()=>{},1000);
+`;
+  const setup = new SimpleStore(file, { recover: false });
+  try {
+    setup.setCap('simple-a', '1000000000');
+  } finally {
+    setup.close();
+  }
+  const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', '-e', src], {
+    cwd: resolve(import.meta.dir, '../../../..'),
+    env: { HOME: dir, PATH: process.env.PATH, DB: file },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  let running = true;
+  try {
+    const first = await child.stdout.getReader().read();
+    expect(new TextDecoder().decode(first.value)).toContain('ready');
+    const contender = new SimpleStore(file);
+    try {
+      expect(contender.admit('simple-a', 100000000n)).toEqual({
+        accepted: false,
+        reason: 'busy',
+      });
+      expect(contender.status('simple-a')).toMatchObject({
+        spentNanos: '0',
+        openReservations: 1,
+      });
+    } finally {
+      contender.close();
+    }
+    child.kill();
+    running = false;
+    await child.exited;
+    const recovered = new SimpleStore(file);
+    try {
+      expect(recovered.status('simple-a')).toMatchObject({
+        spentNanos: '100000000',
+        openReservations: 0,
+      });
+      expect(recovered.events('simple-a', 1)[0]).toMatchObject({
+        action: 'crash-recovered',
+      });
+    } finally {
+      recovered.close();
+    }
+  } finally {
+    if (running) {
+      child.kill();
+      await child.exited;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simple store startup recovery charges every persisted open reservation once', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-recovery-');
+  const file = dir + '/simple.db';
+  try {
+    const db = new SimpleStore(file);
+    let id: string;
+    try {
+      db.setCap('simple-a', '1000000000');
+      const admitted = db.admit('simple-a', 250000000n);
+      if (!admitted.accepted) throw Error('admission refused');
+      id = admitted.reservation.id;
+    } finally {
+      db.close();
+    }
+    const recovered = new SimpleStore(file);
+    try {
+      expect(recovered.reservation(id)).toMatchObject({ state: 'settled' });
+      expect(recovered.status('simple-a')).toMatchObject({
+        spentNanos: '250000000',
+        heldNanos: '0',
+        openReservations: 0,
+      });
+      expect(recovered.events('simple-a', 1)[0]).toMatchObject({
+        action: 'crash-recovered',
+        detail: { reservationId: id, estimateNanos: '250000000' },
+      });
+      expect(recovered.status('simple-a').spentNanos).toBe('250000000');
+    } finally {
+      recovered.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simple store migrates a version one file and stamps a distinct application id', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-migration-');
+  const file = dir + '/simple.db';
+  try {
+    const raw = new Database(file, {
+      create: true,
+      readwrite: true,
+      strict: true,
+    });
+    raw.exec(`CREATE TABLE pool (
+      pool_id TEXT PRIMARY KEY,
+      cap_nanos TEXT NOT NULL,
+      spent_nanos TEXT NOT NULL,
+      paused INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE event (
+      seq INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      pool_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      detail TEXT NOT NULL
+    );
+    INSERT INTO pool VALUES ('simple-a','1000000000','7',0,1);
+    PRAGMA user_version=1;`);
+    raw.close();
+    const db = new SimpleStore(file);
+    try {
+      expect(db.status('simple-a')).toMatchObject({
+        capNanos: '1000000000',
+        spentNanos: '7',
+      });
+      expect(db.admit('simple-a', 1n).accepted).toBe(true);
+    } finally {
+      db.close();
+    }
+    const probe = new Database(file, { readonly: true });
+    try {
+      expect(probe.query<{ user_version: number }, []>('PRAGMA user_version').get()).toEqual({
+        user_version: 2,
+      });
+      expect(probe.query<{ application_id: number }, []>('PRAGMA application_id').get()).toEqual({
+        application_id: SIMPLE_APPLICATION_ID,
+      });
+    } finally {
+      probe.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simple events bound each pool and refusals update one counted row', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-events-');
+  const file = dir + '/simple.db';
+  try {
+    const db = new SimpleStore(file);
+    try {
+      for (let i = 0; i < 3; i++) db.record('simple-a', 'cap-refused', { reservedNanos: '1' });
+      const refused = db.events('simple-a', 10);
+      expect(refused).toHaveLength(1);
+      expect(refused[0]?.detail).toMatchObject({
+        count: 3,
+        reservedNanos: '1',
+      });
+      for (let i = 0; i < 1005; i++) db.record('simple-b', 'probe', { n: i });
+      const bounded = db.events('simple-b', 1100);
+      expect(bounded).toHaveLength(1000);
+      expect(bounded[0]?.detail).toMatchObject({ n: 1004 });
+      expect(bounded[999]?.detail).toMatchObject({ n: 5 });
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simple and included database paths refuse hard-linked or identical targets', () => {
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-alias-');
+  const old = { ...process.env };
+  try {
+    const ledger = dir + '/ledger.db';
+    const simple = dir + '/simple.db';
+    writeFileSync(ledger, '');
+    linkSync(ledger, simple);
+    Object.assign(process.env, {
+      SIRIUS_INCLUDED_DB: ledger,
+      SIRIUS_SIMPLE_DB: simple,
+    });
+    expect(() => assertSimpleDatabaseLocation()).toThrow();
+    expect(() => new SimpleStore(simple)).toThrow();
+    Object.assign(process.env, { SIRIUS_SIMPLE_DB: ledger });
+    expect(() => assertSimpleDatabaseLocation()).toThrow();
+  } finally {
+    restoreEnv(old);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settled usage never exceeds the admitted bound across model cache and output mixes', () => {
+  const cacheMixes = [
+    { plain: 1000, read: 0, write: 0 },
+    { plain: 1000, read: 500, write: 0 },
+    { plain: 1000, read: 0, write: 500 },
+    { plain: 1000, read: 250, write: 250 },
+    { plain: 200000, read: 50000, write: 1000 },
+    { plain: 270000, read: 2000, write: 1000 },
+    { plain: 900000, read: 50000, write: 25000 },
+  ];
+  for (const model of Object.keys(rates) as (keyof typeof rates)[]) {
+    for (const maxOutput of [16, 1024, 32768]) {
+      const admitted = bound(model, maxOutput);
+      for (const mix of cacheMixes) {
+        for (const outputTokens of [0, Math.min(16, maxOutput), maxOutput]) {
+          const inputTokens = model.startsWith('gpt-')
+            ? mix.plain + mix.read + mix.write
+            : mix.plain;
+          const usage = model.startsWith('gpt-')
+            ? {
+                input_tokens: inputTokens,
+                output_tokens: outputTokens,
+                input_tokens_details: {
+                  cached_tokens: mix.read,
+                  cache_write_tokens: mix.write,
+                },
+              }
+            : {
+                input_tokens: inputTokens,
+                output_tokens: outputTokens,
+                cache_read_input_tokens: mix.read,
+                cache_creation_input_tokens: mix.write,
+              };
+          expect(cost(model, usage)).toBeLessThanOrEqual(admitted);
+        }
+      }
+    }
   }
 });
 

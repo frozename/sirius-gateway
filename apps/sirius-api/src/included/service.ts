@@ -1,10 +1,10 @@
 import { agenticBody, scopedBody, UnapprovedContext } from './scoped';
-import { Injectable } from '@nestjs/common';
+import { Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
 import { approvedBody, digest, equalHash, ledgerPath, loadIncluded, type Provider } from './config';
 import { Observation, prepare } from './native';
-import { SimpleStore, simplePath } from './simple';
+import { assertSimpleDatabaseLocation, SimpleStore, simplePath } from './simple';
 import { createHash } from 'node:crypto';
 
 function refuse(status = 503, code = 'included_unavailable') {
@@ -121,9 +121,11 @@ function errorName(error: unknown) {
 }
 
 interface SimpleReservation {
+  id: string;
   pool: string;
   estimate: bigint;
   finished: boolean;
+  completion?: Promise<boolean>;
 }
 
 type SimpleOutcome =
@@ -131,24 +133,63 @@ type SimpleOutcome =
   | { type: 'release'; reason: string; status?: number; errorType?: string }
   | { type: 'unknown'; reason: string };
 
+const simpleWriteBackoff = [250, 350, 500, 900];
+
+function delay(milliseconds: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
 @Injectable()
-export class IncludedService {
+export class IncludedService implements OnModuleDestroy, OnModuleInit {
   // Production destinations are fixed. Only loopback test harnesses override this seam.
   protected send(url: string, init: RequestInit) {
     return fetch(url, init);
   }
 
-  private static simpleActive = new Map<string, SimpleReservation>();
+  constructor() {
+    assertSimpleDatabaseLocation();
+  }
+
+  onModuleInit() {
+    if (
+      process.env.SIRIUS_INCLUDED_ENABLE === '1' &&
+      process.env.SIRIUS_SIMPLE_DB &&
+      process.env.LLAMACTL_PROVIDERS_FILE &&
+      process.env.SIRIUS_INCLUDED_POLICY &&
+      loadIncluded().providers.some((p) => p.mode === 'SIMPLE_CAP')
+    )
+      this.getSimpleStore();
+  }
+
+  onModuleDestroy() {
+    this.simpleStore?.close();
+    this.simpleStore = undefined;
+    this.simpleStorePath = undefined;
+  }
+
+  private simpleActive = new Map<string, SimpleReservation>();
+  private simpleStore: SimpleStore | undefined;
+  private simpleStorePath: string | undefined;
+
+  private getSimpleStore() {
+    const path = simplePath();
+    if (this.simpleStore && this.simpleStorePath === path) return this.simpleStore;
+    const next = new SimpleStore(path);
+    this.simpleStore?.close();
+    this.simpleStore = next;
+    this.simpleStorePath = path;
+    this.simpleActive.clear();
+    return next;
+  }
 
   private simpleState(store: SimpleStore, pool: string) {
     const state = store.status(pool);
-    const active = IncludedService.simpleActive.get(pool);
-    const held = active && !active.finished ? active.estimate : 0n;
-    const remaining = BigInt(state.capNanos) - BigInt(state.spentNanos) - held;
+    const open = state.openReservations > 0 || this.simpleActive.has(pool);
+    const remaining = BigInt(state.remainingNanos);
     return {
-      available: !state.paused && !active && remaining > 0n,
+      available: !state.paused && !open && remaining > 0n,
       usableNanos: String(remaining > 0n ? remaining : 0n),
-      heldNanos: String(held),
+      heldNanos: state.heldNanos,
       spentNanos: state.spentNanos,
       externalNanos: '0',
       marginNanos: '0',
@@ -162,59 +203,94 @@ export class IncludedService {
   }
 
   private beginSimple(store: SimpleStore, pool: string, estimate: bigint) {
-    const state = store.status(pool);
-    if (state.paused) {
-      store.record(pool, 'pause-refused', { reservedNanos: String(estimate) });
-      return refuse(503, 'pool_paused');
-    }
-    if (IncludedService.simpleActive.has(pool)) {
+    if (this.simpleActive.has(pool)) {
       store.record(pool, 'busy-refused', { reservedNanos: String(estimate) });
       return refuse(409, 'pool_busy');
     }
-    if (BigInt(state.spentNanos) + estimate > BigInt(state.capNanos)) {
-      store.record(pool, 'cap-refused', {
-        reservedNanos: String(estimate),
-        spentNanos: state.spentNanos,
-        capNanos: state.capNanos,
-      });
+    const admitted = store.admit(pool, estimate);
+    if (!admitted.accepted) {
+      if (admitted.reason === 'paused') return refuse(503, 'pool_paused');
+      if (admitted.reason === 'busy') return refuse(409, 'pool_busy');
       return refuse(429, 'pool_cap_reached');
     }
-    const reservation: SimpleReservation = { pool, estimate, finished: false };
-    IncludedService.simpleActive.set(pool, reservation);
+    const reservation: SimpleReservation = {
+      id: admitted.reservation.id,
+      pool,
+      estimate,
+      finished: false,
+    };
+    this.simpleActive.set(pool, reservation);
     return reservation;
   }
 
   private finishSimple(store: SimpleStore, reservation: SimpleReservation, outcome: SimpleOutcome) {
-    if (reservation.finished) return;
-    reservation.finished = true;
-    try {
+    if (!reservation.completion)
+      reservation.completion = this.completeSimple(store, reservation, outcome);
+    return reservation.completion;
+  }
+
+  private async completeSimple(
+    store: SimpleStore,
+    reservation: SimpleReservation,
+    outcome: SimpleOutcome,
+  ) {
+    const label =
+      outcome.type === 'settle'
+        ? 'settle'
+        : outcome.type === 'unknown'
+          ? 'charge-estimate'
+          : 'release';
+    const write = () => {
       if (outcome.type === 'settle') {
-        store.charge(reservation.pool, outcome.actual, 'settle', {
+        store.settleReservation(reservation.id, outcome.actual, 'settle', {
           reservedNanos: String(reservation.estimate),
           actualNanos: String(outcome.actual),
         });
       } else if (outcome.type === 'unknown') {
-        store.charge(reservation.pool, reservation.estimate, 'charge-estimate', {
+        store.settleReservation(reservation.id, reservation.estimate, 'charge-estimate', {
           reservedNanos: String(reservation.estimate),
           reason: outcome.reason,
         });
-        console.error(
-          'simple pool unknown outcome pool=' +
-            JSON.stringify(reservation.pool) +
-            ' reason=' +
-            JSON.stringify(outcome.reason),
-        );
       } else {
-        store.record(reservation.pool, 'release', {
+        store.releaseReservation(reservation.id, {
           reason: outcome.reason,
           ...(outcome.status === undefined ? {} : { status: outcome.status }),
           ...(outcome.errorType === undefined ? {} : { errorType: outcome.errorType }),
         });
       }
-    } finally {
-      if (IncludedService.simpleActive.get(reservation.pool) === reservation)
-        IncludedService.simpleActive.delete(reservation.pool);
+    };
+    let failure: unknown;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) await delay(simpleWriteBackoff[attempt - 1]!);
+      try {
+        write();
+        reservation.finished = true;
+        if (this.simpleActive.get(reservation.pool) === reservation)
+          this.simpleActive.delete(reservation.pool);
+        if (outcome.type === 'unknown')
+          console.error(
+            'simple pool unknown outcome pool=' +
+              JSON.stringify(reservation.pool) +
+              ' reason=' +
+              JSON.stringify(outcome.reason),
+          );
+        return true;
+      } catch (error) {
+        failure = error;
+      }
     }
+    console.error(
+      'simple pool write failed pool=' +
+        JSON.stringify(reservation.pool) +
+        ' reservation=' +
+        JSON.stringify(reservation.id) +
+        ' action=' +
+        JSON.stringify(label) +
+        ' error=' +
+        JSON.stringify(errorName(failure)) +
+        (outcome.type === 'unknown' ? ' reason=' + JSON.stringify(outcome.reason) : ''),
+    );
+    return false;
   }
 
   private async forwardSimple(options: {
@@ -248,13 +324,11 @@ export class IncludedService {
     } catch (error) {
       const type = errorName(error);
       console.error('simple upstream transport error type=' + JSON.stringify(type));
-      finish({ type: 'release', reason: 'transport_error', errorType: type });
-      return refuse();
-    }
-    if (abort.aborted) {
-      await response.body?.cancel().catch(() => {});
-      console.error('simple upstream transport error type="AbortError"');
-      finish({ type: 'release', reason: 'transport_error', errorType: 'AbortError' });
+      await finish({
+        type: 'release',
+        reason: 'transport_error',
+        errorType: type,
+      });
       return refuse();
     }
     if (response.status < 200 || response.status >= 300) {
@@ -264,7 +338,7 @@ export class IncludedService {
           response.status +
           (type ? ' error.type=' + JSON.stringify(type) : ''),
       );
-      finish({
+      await finish({
         type: 'release',
         reason: 'upstream_status',
         status: response.status,
@@ -275,7 +349,7 @@ export class IncludedService {
         : refuse(502, 'upstream_unconfirmed');
     }
     if (!response.body) {
-      finish({ type: 'unknown', reason: 'missing_body' });
+      await finish({ type: 'unknown', reason: 'missing_body' });
       return refuse();
     }
     const type = response.headers.get('content-type')?.split(';')[0]?.trim();
@@ -283,54 +357,60 @@ export class IncludedService {
     if (!options.stream) {
       if (type !== 'application/json') {
         await response.body.cancel().catch(() => {});
-        finish({ type: 'unknown', reason: 'invalid_content_type' });
+        await finish({ type: 'unknown', reason: 'invalid_content_type' });
         return refuse(502);
       }
       try {
         const bytes = await bounded(response);
         meter.json(JSON.parse(bytes.toString()));
         const actual = meter.finish();
-        finish({ type: 'settle', actual });
+        if (!(await finish({ type: 'settle', actual }))) return refuse();
         return new Response(bytes, {
           headers: { 'content-type': 'application/json' },
         });
       } catch {
-        finish({ type: 'unknown', reason: 'missing_usage' });
+        await finish({ type: 'unknown', reason: 'missing_usage' });
         return refuse();
       }
     }
     if (type !== 'text/event-stream') {
       await response.body.cancel().catch(() => {});
-      finish({ type: 'unknown', reason: 'invalid_content_type' });
+      await finish({ type: 'unknown', reason: 'invalid_content_type' });
       return refuse(502);
     }
     const reader = response.body.getReader();
     let size = 0,
       closed = false;
+    let closing: Promise<void> | undefined;
     const terminal: Uint8Array[] = [];
     const close = () => {
-      if (closed) return;
+      if (closing) return closing;
       closed = true;
       abort.removeEventListener('abort', onAbort);
-      try {
+      closing = (async () => {
         if (!reservation.finished) {
-          if (size > 0) finish({ type: 'unknown', reason: 'stream_cut' });
-          else
-            finish({
-              type: 'release',
-              reason: 'stream_closed_before_bytes',
-              errorType: 'StreamClosed',
-            });
+          let outcome: SimpleOutcome = {
+            type: 'unknown',
+            reason: size > 0 ? 'stream_cut' : 'stream_closed',
+          };
+          if (meter.terminal) {
+            try {
+              outcome = { type: 'settle', actual: meter.settledCost() };
+            } catch {
+              // Terminal usage that cannot be priced is not terminal usage.
+            }
+          }
+          await finish(outcome);
         }
-      } finally {
-        options.store.close();
-      }
+      })();
+      return closing;
     };
     const onAbort = () => {
       void reader.cancel().catch(() => {});
-      close();
+      void close();
     };
     abort.addEventListener('abort', onAbort, { once: true });
+    if (abort.aborted) onAbort();
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -342,13 +422,13 @@ export class IncludedService {
               try {
                 actual = meter.finish();
               } catch {
-                finish({ type: 'unknown', reason: 'missing_usage' });
+                await finish({ type: 'unknown', reason: 'missing_usage' });
                 throw Error('incomplete usage');
               }
-              finish({ type: 'settle', actual });
+              if (!(await finish({ type: 'settle', actual }))) throw Error('settlement');
               for (const bytes of terminal) controller.enqueue(bytes);
               controller.close();
-              close();
+              await close();
               return;
             }
             size += value.length;
@@ -362,14 +442,16 @@ export class IncludedService {
             return;
           }
         } catch {
-          close();
+          const finishing = close();
           await reader.cancel().catch(() => {});
+          await finishing;
           controller.error(Error('incomplete managed stream'));
         }
       },
       async cancel() {
-        close();
+        const finishing = close();
         await reader.cancel().catch(() => {});
+        await finishing;
       },
     });
     options.transferred();
@@ -387,16 +469,12 @@ export class IncludedService {
   ): Promise<Response> {
     if (process.env.SIRIUS_INCLUDED_ENABLE !== '1') return refuse();
     let ledger: Ledger | undefined;
-    let simpleDb: SimpleStore | undefined;
     let transferred = false;
     const getLedger = () => {
       if (!ledger) ledger = new Ledger(ledgerPath());
       return ledger;
     };
-    const getSimple = () => {
-      if (!simpleDb) simpleDb = new SimpleStore(simplePath());
-      return simpleDb;
-    };
+    const getSimple = () => this.getSimpleStore();
     try {
       const { providers, clients, manifestHash } = loadIncluded();
       const statusToken = process.env.SIRIUS_INCLUDED_STATUS_TOKEN?.trim();
@@ -469,7 +547,7 @@ export class IncludedService {
           const report = p.mode === 'SIMPLE_CAP' ? undefined : getLedger().audit(p.poolId);
           const open =
             p.mode === 'SIMPLE_CAP'
-              ? IncludedService.simpleActive.has(p.poolId)
+              ? this.simpleActive.has(p.poolId) || getSimple().openReservations(p.poolId).length
                 ? 1
                 : 0
               : (report && 'openAttempts' in report ? report.openAttempts : 0) || 0;
@@ -501,7 +579,11 @@ export class IncludedService {
               }),
           );
         });
-        return Response.json({ schemaVersion: 1, validUntil: Date.now() + 30000, resources });
+        return Response.json({
+          schemaVersion: 1,
+          validUntil: Date.now() + 30000,
+          resources,
+        });
       }
       if (
         !client ||
@@ -706,13 +788,7 @@ export class IncludedService {
     } catch {
       return refuse();
     } finally {
-      if (!transferred) {
-        try {
-          ledger?.close();
-        } finally {
-          simpleDb?.close();
-        }
-      }
+      if (!transferred) ledger?.close();
     }
   }
 }
