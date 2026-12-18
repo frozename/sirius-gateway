@@ -282,8 +282,9 @@ const jsonArguments = z
 // Anthropic can return a thinking block even when the request never enabled
 // thinking, and Pi replays it verbatim ahead of the assistant tool_use blocks.
 // Only that replayed shape is admitted. The opaque signature/data is bounded
-// only to limit parsing work: it is dropped before scanning or forwarding, so
-// base64-looking content cannot false-positive the secret scan.
+// only to limit parsing work: it is upstream-signed model output, verified
+// upstream rather than client content, so it is never scanned or redacted
+// (base64 false positives) but still counts toward the wire cap.
 const MAX_THINKING_OPAQUE = 131072;
 const thinkingBlock = z.strictObject({
   type: z.literal('thinking'),
@@ -610,13 +611,18 @@ const openaiAgentic = z
 // key. The bound caps how deeply containers are descended; beyond it the scan
 // fails closed instead of trusting pathological nesting.
 const MAX_SECRET_SCAN_CONTAINER_DEPTH = 64;
-function leaked(value: unknown, depth = 0): boolean {
+function leaked(value: unknown, depth = 0, opaque?: WeakSet<object>): boolean {
   if (typeof value === 'string') return SECRET.test(value);
   if (depth > MAX_SECRET_SCAN_CONTAINER_DEPTH) throw new UnapprovedContext();
-  if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1));
+  if (Array.isArray(value)) return value.some((v) => leaked(v, depth + 1, opaque));
   if (value !== null && typeof value === 'object')
-    // Keys are strings, so the container bound does not apply to them.
-    return Object.entries(value).some(([k, v]) => leaked(k) || leaked(v, depth + 1));
+    // Keys are strings, so the container bound does not apply to them. The
+    // upstream-signed replay bytes are the one exemption: they are verified
+    // upstream rather than client content.
+    return Object.entries(value).some(([k, v]) => {
+      const opaqueField = opaque?.has(value) && (k === 'signature' || k === 'data');
+      return !opaqueField && (leaked(k) || leaked(v, depth + 1, opaque));
+    });
   return false;
 }
 // The cap bounds what actually travels on the agentic wire: UTF-8 bytes, not
@@ -630,35 +636,7 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
     'Use only the explicit engineering task. Client-side function tools are available; use them when the task requires file or repository access. Never claim to have used a tool, run a command or edited a file without a tool result confirming it.';
   const { project, ...wire } = body;
   if ('input' in wire) wire.input[0] = { role: 'system', content: system };
-  else {
-    wire.system[0].text = system;
-    // Pi can replay thinking or redacted_thinking even though the agentic
-    // body never enables thinking (see thinkingBlock). Neither opaque value
-    // is scanned or forwarded. Admission has already enforced user boundaries
-    // and strict alternation, so removing an assistant message emptied by
-    // this drop would always leave adjacent user messages; no valid
-    // drop-the-message case exists. Refuse that shape instead of forwarding
-    // empty assistant content or deleting user context.
-    if (
-      wire.messages.some((msg) =>
-        msg.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
-      )
-    ) {
-      let emptied = false;
-      wire.messages = wire.messages.map((msg) => {
-        const content = msg.content.filter(
-          (b) => b.type !== 'thinking' && b.type !== 'redacted_thinking',
-        );
-        if (content.length === 0) emptied = true;
-        return { ...msg, content };
-      });
-      if (emptied) throw Error('thinking-only assistant message');
-    }
-    // prepare() passes this field through on the messages wire. Since the
-    // replay is dropped, the upstream must not require thinking state from
-    // the prior turn or emit another thinking block for the next one.
-    Object.assign(wire, { thinking: { type: 'disabled' } });
-  }
+  else wire.system[0].text = system;
   // Replayed reasoning is dropped, never forwarded (see reasoningItem). The
   // upstream pairs replayed function_call and message item ids with the
   // reasoning item that preceded them, so once any reasoning item is dropped
@@ -673,6 +651,11 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
         delete copy.id;
         return copy;
       });
+  const opaque = new WeakSet<object>();
+  if (!('input' in wire))
+    for (const msg of wire.messages)
+      for (const b of msg.content)
+        if (b.type === 'thinking' || b.type === 'redacted_thinking') opaque.add(b);
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so the decoded argument values are scanned too. The
   // schema already guarantees these parse as objects. A credential can also
@@ -710,7 +693,7 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
     }
   if (
     Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES ||
-    leaked(wire) ||
+    leaked(wire, 0, opaque) ||
     decoded.some((v) => leaked(v)) ||
     joined.some((v) => SECRET.test(v))
   )

@@ -1147,16 +1147,17 @@ test('agentic seats complete Pi edit loops that replay reasoning or thinking', a
       }
     }
     expect(forwarded).toHaveLength(8);
-    // The messages turn that replayed thinking reached the upstream with both
-    // edit calls and results intact, the opaque signature dropped, and thinking
-    // explicitly disabled so the upstream does not require the replay.
+    // The messages turn that replayed thinking reached the upstream with the
+    // signed block byte-identical in position, both edit calls and results
+    // intact, and no thinking field forced onto the request.
     const messagesReplay = JSON.parse(forwarded[m.length - 1]!);
-    expect(messagesReplay.thinking).toEqual({ type: 'disabled' });
-    expect(forwarded[m.length - 1]).not.toContain('ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=');
-    for (const msg of messagesReplay.messages)
-      for (const b of msg.content)
-        expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+    expect(messagesReplay.thinking).toBeUndefined();
+    const replayedThinking = m[3].messages[5].content[0];
+    expect(JSON.stringify(messagesReplay.messages[5].content[0])).toBe(
+      JSON.stringify(replayedThinking),
+    );
     expect(messagesReplay.messages[5].content.map((b: { type?: string }) => b.type)).toEqual([
+      'thinking',
       'tool_use',
       'tool_use',
     ]);

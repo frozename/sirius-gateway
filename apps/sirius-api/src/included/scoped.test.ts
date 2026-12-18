@@ -1127,7 +1127,7 @@ for (const route of ['responses', 'messages'] as const) {
   });
 }
 
-test('messages agentic drops replayed thinking before forwarding and keeps the loop paired', async () => {
+test('messages agentic forwards replayed thinking byte-identical and keeps the loop paired', async () => {
   const t4 = await editTurn('messages', 4);
   const replayed = t4.messages[5]!;
   expect(replayed.content.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
@@ -1136,11 +1136,9 @@ test('messages agentic drops replayed thinking before forwarding and keeps the l
     thinking: '',
     signature: fakeThinkingSignature,
   });
+  const replayedBytes = JSON.stringify(replayed.content[0]);
   const { wire } = agenticBody('messages', t4, ['approved-project']);
-  // The opaque signature is not inspected or forwarded, and the upstream is
-  // explicitly kept out of thinking mode so it does not need the replay.
-  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
-  expect(JSON.stringify(wire)).not.toContain(fakeThinkingSignature);
+  expect((wire as { thinking?: unknown }).thinking).toBeUndefined();
   const messages = messagesOf(wire);
   expect(messages.map((m) => m.role)).toEqual([
     'user',
@@ -1151,26 +1149,39 @@ test('messages agentic drops replayed thinking before forwarding and keeps the l
     'assistant',
     'user',
   ]);
-  for (const msg of messages)
-    for (const b of msg.content)
-      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+  expect(JSON.stringify(messages[5]!.content[0])).toBe(replayedBytes);
+  expect(JSON.stringify(wire)).toContain(fakeThinkingSignature);
   // Both edit calls survive in order, still paired to their results by id.
   const calls = messages[5]!.content;
-  expect(calls.map((b) => b.type)).toEqual(['tool_use', 'tool_use']);
+  expect(calls.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
   const results = messages[6]!.content;
   expect(results.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
-  expect(results.map((b) => b.tool_use_id)).toEqual(calls.map((b) => b.id));
+  expect(results.map((b) => b.tool_use_id)).toEqual(calls.slice(1).map((b) => b.id));
 });
 
-test('messages agentic drops replayed redacted thinking before forwarding', async () => {
+test('messages agentic forwards replayed redacted thinking byte-identical', async () => {
   const body = structuredClone(await editTurn('messages', 4));
   body.messages[5]!.content[0] = { type: 'redacted_thinking', data: fakeRedactedData };
+  const replayedBytes = JSON.stringify(body.messages[5]!.content[0]);
   const { wire } = agenticBody('messages', body, ['approved-project']);
-  expect((wire as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
-  expect(JSON.stringify(wire)).not.toContain(fakeRedactedData);
-  for (const msg of messagesOf(wire))
-    for (const b of msg.content)
-      expect(b.type !== 'thinking' && b.type !== 'redacted_thinking').toBe(true);
+  expect((wire as { thinking?: unknown }).thinking).toBeUndefined();
+  expect(JSON.stringify(messagesOf(wire)[5]!.content[0])).toBe(replayedBytes);
+  expect(JSON.stringify(wire)).toContain(fakeRedactedData);
+});
+
+test('messages agentic forwards secret-looking opaque replay bytes untouched', async () => {
+  const t4 = await editTurn('messages', 4);
+  const opaque = 'sk-' + 's'.repeat(20);
+  const signed = structuredClone(t4);
+  signed.messages[5]!.content[0]!.signature = opaque;
+  const signedWire = agenticBody('messages', signed, ['approved-project']).wire;
+  const signedBlock = messagesOf(signedWire)[5]!.content[0]!;
+  expect(signedBlock.thinking).toBe('');
+  expect(signedBlock.signature).toBe(opaque);
+  const redacted = structuredClone(t4);
+  redacted.messages[5]!.content[0] = { type: 'redacted_thinking', data: opaque };
+  const redactedWire = agenticBody('messages', redacted, ['approved-project']).wire;
+  expect(messagesOf(redactedWire)[5]!.content[0]!.data).toBe(opaque);
 });
 
 test('messages agentic thinking blocks fail closed outside the shape Pi replays', async () => {
@@ -1221,26 +1232,18 @@ test('messages agentic thinking blocks fail closed outside the shape Pi replays'
   expect(() => run(unknown)).toThrow();
 });
 
-test('messages agentic refuses a thinking-only assistant message after the drop', async () => {
+test('messages agentic forwards a thinking-only assistant message', async () => {
   const body = structuredClone(await editTurn('messages', 1));
+  const thinking = { type: 'thinking', thinking: '', signature: fakeThinkingSignature };
   body.messages.push(
     {
       role: 'assistant',
-      content: [{ type: 'thinking', thinking: '', signature: fakeThinkingSignature }],
+      content: [thinking],
     },
     { role: 'user', content: [{ type: 'text', text: 'continue' }] },
   );
-  let error: unknown;
-  try {
-    agenticBody('messages', body, ['approved-project']);
-  } catch (e) {
-    error = e;
-  }
-  // Empty assistant content cannot go upstream, and removing the message
-  // would break strict user/assistant alternation. This is a shape refusal
-  // (422), never a confidentiality refusal (403).
-  expect(error).toBeDefined();
-  expect(error).not.toBeInstanceOf(UnapprovedContext);
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  expect(JSON.stringify(messagesOf(wire).at(-2)!.content[0])).toBe(JSON.stringify(thinking));
 });
 
 test('messages agentic keeps its confidentiality refusals across the thinking edit loop', async () => {
