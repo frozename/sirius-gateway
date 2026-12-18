@@ -4,8 +4,78 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import { hash, identifier, Ledger, grantSchema, nanos } from '@sirius/policy/credits/ledger';
 import { approvedBody, digest, ledgerPath, loadIncluded } from './config';
+import { formatSimpleUsd, parseSimpleAmount, SimpleStore, simplePath } from './simple';
+
+function simpleAdmin(args: string[]) {
+  const [sub, pool, argument, ...extra] = args;
+  if (!sub || extra.length) throw Error('invalid simple command');
+  if (sub === 'status') {
+    if (argument !== undefined) throw Error('invalid simple command');
+  } else if (sub === 'pause' || sub === 'resume' || sub === 'reservations') {
+    if (!pool || argument !== undefined) throw Error('invalid simple command');
+  } else if (sub === 'set-cap' || sub === 'add' || sub === 'charge' || sub === 'release') {
+    if (!pool || argument === undefined) throw Error('invalid simple command');
+  } else throw Error('invalid simple command');
+  const pools = loadIncluded()
+    .providers.filter((p) => p.mode === 'SIMPLE_CAP')
+    .map((p) => p.poolId);
+  const target = pool === undefined ? undefined : identifier.parse(pool);
+  if (target && !pools.includes(target)) return false;
+  const value = sub === 'set-cap' || sub === 'add' ? parseSimpleAmount(argument!) : undefined;
+  const db = new SimpleStore(simplePath());
+  try {
+    if (sub === 'reservations') {
+      const at = Date.now();
+      return db.openReservations(target!).map((reservation) => ({
+        id: reservation.id,
+        ageMs: Math.max(0, at - reservation.startedAt),
+        estimateNanos: reservation.estimateNanos,
+        estimateUsd: formatSimpleUsd(reservation.estimateNanos),
+      }));
+    }
+    if (sub === 'charge' || sub === 'release') {
+      const reservation = db.reservation(argument!);
+      if (!reservation || reservation.poolId !== target) return false;
+      if (sub === 'charge') {
+        if (reservation.state === 'released') return false;
+        db.settleReservation(reservation.id, BigInt(reservation.estimateNanos), 'charge-estimate', {
+          reservedNanos: reservation.estimateNanos,
+          reason: 'admin_manual',
+        });
+      } else {
+        if (reservation.state === 'settled') return false;
+        db.releaseReservation(reservation.id, { reason: 'admin_manual' });
+      }
+      return {
+        ...db.status(target!),
+        reservationId: reservation.id,
+        reservationState: db.reservation(reservation.id)?.state,
+        estimateNanos: reservation.estimateNanos,
+        estimateUsd: formatSimpleUsd(reservation.estimateNanos),
+      };
+    }
+    if (sub === 'set-cap') db.setCap(target!, value!);
+    else if (sub === 'add') db.addCap(target!, value!);
+    else if (sub === 'pause') db.setPaused(target!, true);
+    else if (sub === 'resume') db.setPaused(target!, false);
+    if (target) {
+      const status = db.status(target);
+      if ((sub === 'set-cap' || sub === 'add') && value !== undefined)
+        return {
+          ...status,
+          amountNanos: value,
+          amountUsd: formatSimpleUsd(value),
+        };
+      return status;
+    }
+    return pools.map((id) => db.status(id));
+  } finally {
+    db.close();
+  }
+}
 
 export function admin([cmd, target, ...rest]: string[], input?: unknown): unknown {
+  if (cmd === 'simple') return simpleAdmin(target === undefined ? [] : [target, ...rest]);
   if (rest.length) throw Error('unexpected arguments');
   if (cmd === 'body') return digest(JSON.stringify(approvedBody(input)));
   if (cmd === 'manifest') return loadIncluded().manifestHash;
@@ -101,8 +171,8 @@ export function admin([cmd, target, ...rest]: string[], input?: unknown): unknow
 
 if (import.meta.main) {
   process.umask(0o077);
+  const args = process.argv.slice(2);
   try {
-    const args = process.argv.slice(2);
     const result = admin(
       args,
       [
@@ -132,7 +202,9 @@ if (import.meta.main) {
     }
   } catch {
     console.error(
-      'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
+      args[0] === 'simple'
+        ? 'Simple pool administration refused. Check command, inventory, amount and protected database path.'
+        : 'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
     );
     process.exitCode = 1;
   }

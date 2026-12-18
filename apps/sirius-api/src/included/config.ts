@@ -12,7 +12,7 @@ const provider = z.strictObject({
   kind: z.enum(['openai', 'anthropic']),
   poolId: identifier,
   apiKeyRef: z.enum(['$SIRIUS_INCLUDED_O', '$SIRIUS_INCLUDED_A']),
-  mode: z.enum(['STRICT_INCLUDED_ONLY', 'CONSERVATIVE_INCLUDED_ONLY', 'DISABLED']),
+  mode: z.enum(['STRICT_INCLUDED_ONLY', 'CONSERVATIVE_INCLUDED_ONLY', 'SIMPLE_CAP', 'DISABLED']),
   generation: z.int().positive(),
   // Per-pool upstream concurrency. Shipping defaults keep single-flight pools byte-identical.
   maxActive: z.int().min(1).max(16).default(1),
@@ -84,6 +84,7 @@ export function loadIncluded() {
     models = new Set<string>(),
     ids = new Set<string>(),
     hashes = new Set<string>();
+  const modeByAlias = new Map<string, Provider['mode']>();
   for (const p of cfg.managedProviders) {
     unique(names, p.name);
     unique(pools, p.poolId);
@@ -107,22 +108,31 @@ export function loadIncluded() {
       for (const alias of m.publicModelIds) {
         if (Object.hasOwn(rates, alias)) throw Error('ambiguous alias');
         unique(names, alias);
+        modeByAlias.set(alias, p.mode);
       }
     }
   }
+  const simpleClients = new Set<string>();
   for (const c of clients) {
+    const modes = new Set(
+      c.aliases
+        .map((alias) => modeByAlias.get(alias))
+        .filter((mode): mode is Provider['mode'] => mode !== undefined),
+    );
+    if (modes.has('SIMPLE_CAP')) {
+      if (c.classification !== 'project-source' || modes.size !== 1 || c.aliases.length !== 1)
+        throw Error('invalid simple binding');
+      simpleClients.add(c.name);
+    }
     if (c.classification === 'project-source') {
+      const routed = modeByAlias.get(c.aliases[0]!);
       if (
         !c.projects ||
         c.aliases.length !== 1 ||
         c.approvals.length ||
         c.background ||
         c.allowFunctions !== c.agentic ||
-        !cfg.managedProviders.some(
-          (p) =>
-            p.mode === 'CONSERVATIVE_INCLUDED_ONLY' &&
-            p.models.some((m) => m.publicModelIds.includes(c.aliases[0]!)),
-        )
+        (routed !== 'CONSERVATIVE_INCLUDED_ONLY' && routed !== 'SIMPLE_CAP')
       )
         throw Error('invalid scoped binding');
     } else if (c.projects || !c.approvals.length || c.agentic) throw Error('missing approval');
@@ -133,9 +143,20 @@ export function loadIncluded() {
   // `agentic` was added after the first rollout. Omitting the defaulted false
   // value from the digest pre-image keeps unchanged schemaVersion-1 policies
   // byte-identical to what main hashed, so existing grants keep matching.
-  const hashed = clients.map(({ agentic, ...client }) =>
-    agentic ? { ...client, agentic } : client,
-  );
+  const hashed = clients.map(({ agentic, ...client }) => {
+    const ordered = agentic ? { ...client, agentic } : client;
+    if (!simpleClients.has(ordered.name)) return ordered;
+    // A simple pool never consults the ledger manifest. Keeping mutable seat
+    // policy out of this pre-image lets a reload tune that seat without
+    // invalidating grants belonging to the ledger-backed modes.
+    const fixed: Record<string, unknown> = { ...ordered };
+    delete fixed.aliases;
+    delete fixed.limitNanos;
+    delete fixed.maxOutput;
+    delete fixed.allowFunctions;
+    delete fixed.agentic;
+    return fixed;
+  });
   // `maxActive` and `conservativeConcurrency` came later still. At their
   // defaults they stay out of the pre-image too, so single-flight pools keep
   // the digest they had before per-pool concurrency existed.

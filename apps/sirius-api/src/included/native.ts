@@ -211,14 +211,13 @@ export class Observation {
     if (this.tail.length > 1048576) throw Error('frame too large');
     for (const frame of frames) this.frame(frame);
   }
-  finish() {
-    if (
-      (this.tail + this.decoder.decode()).trim() ||
-      !this.finished ||
-      !this.usage ||
-      Number(this.usage.output_tokens) > this.max
-    )
+  settledCost() {
+    if (!this.finished || !this.usage || Number(this.usage.output_tokens) > this.max)
       throw Error('incomplete usage');
     return cost(this.model, this.usage);
+  }
+  finish() {
+    if ((this.tail + this.decoder.decode()).trim()) throw Error('incomplete usage');
+    return this.settledCost();
   }
 }
