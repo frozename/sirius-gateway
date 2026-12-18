@@ -131,7 +131,19 @@ test('upstream error logging carries status and type or code only', async () => 
         status: 500,
         upstream: { error: { type: 'x'.repeat(100), message: 'sensitive truncation message' } },
         expectedStatus: 502,
-        expectedDetail: 'x'.repeat(64),
+        expectedDetail: 'other',
+      },
+      {
+        label: 'credential-shaped',
+        status: 500,
+        upstream: {
+          error: {
+            code: 'sk-' + 'a'.repeat(20),
+            message: 'sensitive credential-shaped message',
+          },
+        },
+        expectedStatus: 502,
+        expectedDetail: 'other',
       },
     ];
     for (const c of cases) {
@@ -147,6 +159,7 @@ test('upstream error logging carries status and type or code only', async () => 
       expect(line).toContain(c.expectedDetail);
       expect(line).not.toContain('sensitive');
       expect(line).not.toContain('message');
+      if (c.label === 'credential-shaped') expect(line).not.toContain('sk-');
       expect(line).not.toContain('\n');
       expect(/x{65}/.test(line)).toBe(false);
     }

@@ -1,4 +1,4 @@
-import { agenticBody, scopedBody, UnapprovedContext } from './scoped';
+import { agenticBody, credentialShaped, scopedBody, UnapprovedContext } from './scoped';
 import { Injectable } from '@nestjs/common';
 import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledger';
 import { bound } from '@sirius/policy/credits/pricing';
@@ -65,12 +65,16 @@ async function logUpstreamError(response: Response) {
   } catch {
     // Non-JSON and truncated upstream error bodies carry no loggable detail.
   }
-  const detail = [
+  const safeDetail = (value: unknown) =>
+    typeof value === 'string' && /^[a-z0-9_.-]{1,48}$/.test(value) && !credentialShaped(value)
+      ? value
+      : 'other';
+  const detail: string[] = [];
+  for (const [key, value] of [
     ['error.type', type],
     ['error.code', code],
-  ]
-    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
-    .map(([key, value]) => key + '=' + JSON.stringify(value.slice(0, 64)));
+  ] as const)
+    if (value !== undefined) detail.push(key + '=' + JSON.stringify(safeDetail(value)));
   console.error(
     'included upstream status ' + response.status + (detail.length ? ' ' + detail.join(' ') : ''),
   );
