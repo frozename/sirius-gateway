@@ -1,5 +1,11 @@
 import { test, expect, spyOn } from 'bun:test';
-import { scopedBody, agenticBody, UnapprovedContext } from './scoped';
+import {
+  scopedBody,
+  agenticBody,
+  credentialShaped,
+  UnapprovedContext,
+  WIRE_CAP_BYTES,
+} from './scoped';
 import { resolve } from 'node:path';
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' only forwards explicit single-turn scoped text', () => {
@@ -484,6 +490,58 @@ for (const route of ['responses', 'messages'] as const) {
   });
 }
 
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redaction keeps required names aligned with redacted keys', async () => {
+    const o = route === 'responses';
+    const t1 = await turn(route, 1);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const key = 'AK' + 'IA' + 'ABCDEFGH' + 'IJKLMNOP';
+    const properties: Record<string, unknown> = { x: { type: 'string' } };
+    properties[key] = { type: 'string' };
+    const schema = { type: 'object', properties, required: ['x', key] };
+    const body = structuredClone(t1);
+    if (o) body.tools[0]!.parameters = schema;
+    else body.tools[0]!.input_schema = schema;
+    const { wire } = run(body);
+    const forwarded = (wire as { tools: Record<string, unknown>[] }).tools[0]![
+      o ? 'parameters' : 'input_schema'
+    ] as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(Object.keys(forwarded.properties)).toEqual(['x', PLACEHOLDER]);
+    expect(forwarded.required).toEqual(['x', PLACEHOLDER]);
+    expectRedactedWire(wire);
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic redaction scans command array elements independently', async () => {
+    const o = route === 'responses';
+    const t2 = await turn(route, 2);
+    const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
+    const credential = 's' + 'k' + '-' + 'a'.repeat(20);
+    const input = { command: ['x', credential] };
+    const body = structuredClone(t2);
+    if (o)
+      body.input.find((i) => i.type === 'function_call')!.arguments = JSON.stringify(input);
+    else body.messages[1]!.content[0]!.input = input;
+    const { wire } = run(body);
+    const forwarded = (
+      o
+        ? (JSON.parse(
+            (wire as { input: FixtureItem[] }).input.find((i) => i.type === 'function_call')!
+              .arguments!,
+          ) as { command: string[] })
+        : ((wire as { messages: FixtureMessage[] }).messages[1]!.content[0]!.input as {
+            command: string[];
+          })
+    ).command;
+    expect(forwarded).toEqual(['x', PLACEHOLDER]);
+    expectRedactedWire(wire);
+  });
+}
+
 test('agentic wire cap counts UTF-8 bytes, not UTF-16 units', async () => {
   // 550k two-byte characters pass the old .length cap but exceed 768 KiB once
   // serialized to UTF-8, which is what actually goes on the wire.
@@ -620,6 +678,23 @@ for (const route of ['responses', 'messages'] as const) {
       invalidItem.input.find((i) => i.type === 'function_call')!.id = 'fc_-' + invalidGrammar;
       expect(() => run(invalidItem)).toThrow(UnapprovedContext);
     }
+  });
+}
+
+for (const route of ['responses', 'messages'] as const) {
+  test(route + ' agentic oversized constrained ids fail as shapes before scanning', async () => {
+    const t1 = await turn(route, 1);
+    const credential = 's' + 'k' + '-' + 'a'.repeat(20);
+    const body = structuredClone(t1);
+    body.tools[0]!.name = 'x'.repeat(200) + '!' + credential;
+    let error: unknown;
+    try {
+      agenticBody(route, body, ['approved-project']);
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeDefined();
+    expect(error).not.toBeInstanceOf(UnapprovedContext);
   });
 }
 
@@ -1154,8 +1229,11 @@ for (const route of ['responses', 'messages'] as const) {
       const t1 = await turn(route, 1);
       const t2 = await turn(route, 2);
       const run = (raw: unknown) => agenticBody(route, raw, ['approved-project']);
-      // Each half alone survives the per-string scan; the join matches it.
-      const halves = ['Bearer ' + 'tok', 'en-' + 'x'.repeat(16)];
+      // Each half alone survives the per-string scan; the join matches it. A
+      // token-shaped credential keeps that true under the byte-level final
+      // invariant, which deliberately fails closed on broader Bearer fragments
+      // that continue into JSON structural bytes.
+      const halves = ['s' + 'k' + '-' + 'abc', 'defghij' + '-' + 'x'.repeat(8)];
       const solo = (text: string) => {
         const body = structuredClone(t1);
         if (o) (body.input[1]!.content as FixtureItem[])[0]!.text = text;
@@ -1249,6 +1327,28 @@ for (const route of ['responses', 'messages'] as const) {
   );
 }
 
+test('messages agentic redaction groups 30000 single-slot matches in linear time', () => {
+  const credential = 's' + 'k' + '-' + 'x'.repeat(37);
+  const values = Array.from({ length: 30000 }, () => credential + '/');
+  const body = {
+    project: 'approved-project',
+    model: 'fast',
+    stream: true,
+    max_tokens: 1024,
+    system: [{ type: 'text', text: 'ambient' }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'task' }] }],
+    tools: [{ name: 'read', input_schema: { type: 'object', enum: values } }],
+  };
+  const started = performance.now();
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const elapsed = performance.now() - started;
+  const forwarded = (wire as unknown as { tools: { input_schema: { enum: string[] } }[] }).tools[0]!
+    .input_schema.enum;
+  expect(forwarded).toHaveLength(30000);
+  expect(forwarded.every((value) => value === PLACEHOLDER + '/')).toBe(true);
+  if (elapsed >= 500) throw Error('single-slot span grouping took ' + elapsed + 'ms');
+}, 10000);
+
 test('messages agentic redaction covers a credential split across adjacent tool_result siblings', async () => {
   const body = structuredClone(await editTurn('messages', 4));
   const results = body.messages[6]!.content;
@@ -1301,6 +1401,45 @@ for (const route of ['responses', 'messages'] as const) {
     expect(() => run(missing)).toThrow(UnapprovedContext);
   });
 }
+
+test('agentic credential scan stays linear for adversarial cap-sized inputs', () => {
+  const cap = WIRE_CAP_BYTES;
+  const repeated = (unit: string) => unit.repeat(Math.ceil(cap / unit.length)).slice(0, cap);
+  const filled = (prefix: string, fill: string) => (prefix + fill.repeat(cap)).slice(0, cap);
+  const keyNearMiss = 'x'.repeat(11);
+  const valueNearMiss = 'y'.repeat(7);
+  const cases: [string, string][] = [['armor begin prefixes', repeated('-----' + 'BEGIN ')]];
+  for (const [label, prefix] of [
+    ['sk', 's' + 'k-'],
+    ['ghp', 'gh' + 'p_'],
+    ['gho', 'gh' + 'o_'],
+    ['ghu', 'gh' + 'u_'],
+    ['ghs', 'gh' + 's_'],
+    ['ghr', 'gh' + 'r_'],
+    ['github_pat', 'github' + '_pat_'],
+    ['AKIA', 'AK' + 'IA'],
+  ] as const)
+    cases.push([label + ' near misses', repeated(prefix + keyNearMiss + ' ')]);
+  const bearer = 'Be' + 'arer ';
+  cases.push(['bearer near misses', repeated(bearer + keyNearMiss + ' ')]);
+  for (const [label, prefix] of [
+    ['password', 'pass' + 'word' + '='],
+    ['api_key', 'api' + '_key' + '='],
+    ['access_token', 'access' + '_token' + '='],
+  ] as const)
+    cases.push([label + ' near misses', repeated(prefix + valueNearMiss + ' ')]);
+  cases.push(['token key-character run', filled('s' + 'k-', 'x')]);
+  cases.push(['bearer key-character run', filled(bearer, 'x')]);
+  cases.push(['api_key space run', filled('api' + '_key' + '=', ' ')]);
+  cases.push(['bearer space run', filled(bearer, ' ')]);
+  for (const [label, input] of cases) {
+    expect(Buffer.byteLength(input, 'utf8')).toBe(cap);
+    const started = performance.now();
+    credentialShaped(input);
+    const elapsed = performance.now() - started;
+    if (elapsed >= 500) throw Error(label + ' scan took ' + elapsed + 'ms');
+  }
+}, 15000);
 
 for (const route of ['responses', 'messages'] as const) {
   test(

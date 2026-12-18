@@ -36,7 +36,7 @@ const anthropic = z.strictObject({
 });
 
 const SECRET =
-  /-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
+  /\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S{12,}|(?:password|api[_-]?key|access[_-]?token)\s*[:=]\s*["']?[^\s]{8,}/i;
 
 // Policy refusals (wrong project, non-agentic secret-shaped material, or an
 // unredactable or oversize agentic wire) stay 403; every other agenticBody
@@ -228,21 +228,26 @@ const token = '[A-Za-z0-9_-]';
 // These fields are opaque upstream echo values rather than redactable message
 // content. Scan them inside the grammar so a credential-shaped value that
 // also violates the grammar is still a policy refusal, not a shape refusal.
-function refuseCredentialShaped(value: string) {
-  if (credentialShaped(value)) throw new UnapprovedContext();
+// An oversize value is already a shape refusal; enforcing that ceiling before
+// scanning keeps the ceiling a real bound on validation work.
+function refuseCredentialShaped(limit: number) {
+  return (value: string) => {
+    if (value.length > limit) return;
+    if (credentialShaped(value)) throw new UnapprovedContext();
+  };
 }
 // Anthropic documents custom tool names as 1-128 characters of letters,
 // digits, underscores and hyphens (SDK tool documentation).
 const anthropicToolName = z
   .string()
   .regex(new RegExp('^' + token + '{1,128}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(128));
 // pi-ai normalizes tool ids to this grammar and cites Anthropic's documented
 // 64-character maximum; both bounds come from that cited requirement.
 const anthropicId = z
   .string()
   .regex(new RegExp('^' + token + '{1,64}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(64));
 // Chosen fail-closed assumption (unconfirmed upstream): the OpenAI Responses
 // SDK publishes no charset or length bound for function tool names or for
 // opaque call ids, so the 64-character id ceiling and token charset apply to
@@ -250,24 +255,24 @@ const anthropicId = z
 const openaiToken = z
   .string()
   .regex(new RegExp('^' + token + '{1,64}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(64));
 // pi-ai drops replayed item ids that do not match the item kind -
 // function_call ids are fc_* and message ids msg_* - so the prefixes are
 // confirmed by the client; the 64-character total ceiling stays an assumption.
 const openaiCallItemId = z
   .string()
   .regex(new RegExp('^fc_' + token + '{1,61}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(64));
 const openaiMessageItemId = z
   .string()
   .regex(new RegExp('^msg_' + token + '{1,61}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(64));
 // Reasoning item ids are rs_* in deployed-client traffic; the same 64-character
 // ceiling applies.
 const openaiReasoningItemId = z
   .string()
   .regex(new RegExp('^rs_' + token + '{1,61}$'))
-  .superRefine(refuseCredentialShaped);
+  .superRefine(refuseCredentialShaped(64));
 // The OpenAI upstream returns a reasoning output item even when Pi's thinking
 // level is off, and Pi replays that item verbatim (store false, so it is
 // stateless) ahead of the assistant output it preceded. Only that replayed
@@ -373,10 +378,12 @@ function duplicateJsonKeys(source: string): boolean {
 // a scalar or an array never appears in captured Pi traffic and is refused
 // rather than guessed at. The length bound is applied before parsing so a
 // pathological string never reaches JSON.parse.
+const MAX_FUNCTION_ARGUMENTS = 96000;
 const jsonArguments = z
   .string()
-  .max(96000)
+  .max(MAX_FUNCTION_ARGUMENTS)
   .refine((value) => {
+    if (value.length > MAX_FUNCTION_ARGUMENTS) return false;
     try {
       const parsed: unknown = JSON.parse(value);
       return (
@@ -760,29 +767,47 @@ function mergeSpans(spans: Span[]) {
 // A BEGIN marker redacts the complete armor transport object, not merely the
 // marker line: leaving the payload or END line behind would still replay the
 // credential material the marker announced. A missing or mismatched END line
-// is unredactable and therefore a policy refusal.
-function armorEnd(text: string, start: number) {
-  const firstBreak = text.indexOf('\n', start);
-  const beginEnd = firstBreak === -1 ? text.length : firstBreak;
-  const beginLine = text.slice(start, beginEnd).replace(/\r$/, '');
-  const begin = /^-----BEGIN ([^\n\r]*?PRIVATE KEY)-----/i.exec(beginLine);
-  if (!begin || firstBreak === -1) throw new UnapprovedContext();
-  const wanted = '-----END ' + begin[1] + '-----';
-  const endPattern = new RegExp(wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-  let position = firstBreak + 1;
-  while (position <= text.length) {
-    const newline = text.indexOf('\n', position);
-    const end = newline === -1 ? text.length : newline;
-    const line = text.slice(position, end).replace(/\r$/, '');
-    const marker = endPattern.exec(line);
-    if (marker) return position + marker.index + marker[0].length;
-    if (newline === -1) break;
-    position = newline + 1;
+// is unredactable and therefore a policy refusal. Detection scans each line
+// once instead of asking a regex alternation to backtrack across every partial
+// BEGIN prefix.
+function scanArmorSpans(text: string) {
+  const folded = text.toLowerCase();
+  const positions = folded.length === text.length;
+  const spans: Span[] = [];
+  const beginMarker = '-----begin ';
+  const privateKey = 'private key';
+  const privateKeyEnd = privateKey + '-----';
+  let position = 0;
+  while (position < folded.length) {
+    const newline = folded.indexOf('\n', position);
+    const lineEnd = newline === -1 ? folded.length : newline;
+    const line = folded.slice(position, lineEnd);
+    const begin = line.indexOf(beginMarker);
+    if (begin === -1 || line.indexOf(privateKey, begin + beginMarker.length) === -1) {
+      if (newline === -1) break;
+      position = newline + 1;
+      continue;
+    }
+    // Lowercasing a small number of unicode codepoints expands them. When that
+    // happens positions no longer map to the scan form, so armor-shaped input
+    // fails closed rather than redacting approximate offsets.
+    if (!positions || newline === -1) throw new UnapprovedContext();
+    const close = line.indexOf(privateKeyEnd, begin + beginMarker.length);
+    const carriage = line.indexOf('\r', begin);
+    const limit = carriage === -1 ? line.length : carriage;
+    if (close === -1 || close + privateKeyEnd.length > limit) throw new UnapprovedContext();
+    const label = line.slice(begin + beginMarker.length, close + privateKey.length);
+    const wanted = '-----end ' + label + '-----';
+    const endStart = folded.indexOf(wanted, newline + 1);
+    if (endStart === -1) throw new UnapprovedContext();
+    const end = endStart + wanted.length;
+    spans.push({ start: position + begin, end });
+    position = end;
   }
-  throw new UnapprovedContext();
+  return spans;
 }
 function scanFormSpans(text: string) {
-  const spans: Span[] = [];
+  const spans = scanArmorSpans(text);
   const scan = secretGlobal();
   for (;;) {
     const match = scan.exec(text);
@@ -791,12 +816,7 @@ function scanFormSpans(text: string) {
       scan.lastIndex++;
       continue;
     }
-    let end = match.index + match[0].length;
-    if (/^-----begin /i.test(match[0])) {
-      end = armorEnd(text, match.index);
-      scan.lastIndex = end;
-    }
-    spans.push({ start: match.index, end });
+    spans.push({ start: match.index, end: match.index + match[0].length });
   }
   return mergeSpans(spans);
 }
@@ -879,37 +899,62 @@ function redactJoinedRun(slots: TextSlot[], state: Redaction) {
   if (matches.length === 0) return;
   state.count += matches.length;
   const starts: number[] = [];
+  const ends: number[] = [];
   let offset = 0;
   for (const text of original) {
     starts.push(offset);
     offset += text.length;
+    ends.push(offset);
   }
-  const spans = matches.map(({ start, end }) => {
+  const lowerBound = (values: number[], target: number) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (values[middle]! < target) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  const upperBound = (values: number[], target: number) => {
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (values[middle]! <= target) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  type JoinedSpan = Span & { hit: number[] };
+  const spans: JoinedSpan[] = [];
+  for (const { start, end } of matches) {
+    const first = upperBound(ends, start);
+    const last = lowerBound(starts, end) - 1;
     const hit: number[] = [];
-    for (const [i, text] of original.entries()) {
-      const slotEnd = starts[i]! + text.length;
-      if (start < slotEnd && end > starts[i]!) hit.push(i);
-    }
-    return { start, end, hit };
-  });
-  type JoinedSpan = (typeof spans)[number];
-  const groups: { spans: JoinedSpan[]; hit: Set<number> }[] = [];
+    for (let index = first; index <= last; index++) hit.push(index);
+    if (hit.length === 0) throw new UnapprovedContext();
+    spans.push({ start, end, hit });
+  }
+  // Matches arrive sorted and non-overlapping, so their slot intervals can be
+  // unioned in one pass. A span chain is exact only when all of its matches
+  // land in one slot or one match crosses exactly two slots; the wholesale
+  // fallback below is unchanged.
+  const groups: { spans: JoinedSpan[]; hit: number[]; last: number }[] = [];
   for (const span of spans) {
-    const merged: { spans: JoinedSpan[]; hit: Set<number> } = {
-      spans: [span],
-      hit: new Set(span.hit),
-    };
-    for (;;) {
-      const index = groups.findIndex((group) => [...merged.hit].some((hit) => group.hit.has(hit)));
-      if (index === -1) break;
-      merged.spans.push(...groups[index]!.spans);
-      for (const hit of groups[index]!.hit) merged.hit.add(hit);
-      groups.splice(index, 1);
+    const first = span.hit[0]!;
+    const last = span.hit.at(-1)!;
+    const group = groups.at(-1);
+    if (!group || first > group.last) {
+      groups.push({ spans: [span], hit: [...span.hit], last });
+      continue;
     }
-    groups.push(merged);
+    group.spans.push(span);
+    group.last = Math.max(group.last, last);
+    for (const hit of span.hit) if (hit > group.hit.at(-1)!) group.hit.push(hit);
   }
   for (const group of groups) {
-    const hit = [...group.hit].sort((a, b) => a - b);
+    const hit = group.hit;
     let exact = false;
     if (hit.length === 1) {
       const only = hit[0]!;
@@ -963,7 +1008,7 @@ function redactValue(value: unknown, state: Redaction, depth = 0): unknown {
       else {
         const boxes = value.slice(index, end).map((text) => ({ text: text as string }));
         redactJoinedRun(boxes.map(objectTextSlot), state);
-        out.push(...boxes.map((box) => box.text));
+        out.push(...boxes.map((box) => redactString(box.text, state)));
       }
       index = end;
     }
@@ -1048,11 +1093,10 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   // kit carries no separate redaction knob, so redaction is fixed here.
   // JSON unicode escapes can hide a secret-shaped key or value from a scan
   // of the raw text, so function_call arguments are redacted after decoding
-  // and then re-serialized. Textual sibling blocks are scanned as joined runs
-  // before the per-value pass, and consecutive strings inside an array are
-  // scanned as one joined run rather than independently, so a split match
-  // cannot slip through a boundary and a split key armor can still be removed
-  // as one object.
+  // and then re-serialized. Textual sibling blocks and consecutive strings
+  // inside an array are scanned as joined runs before each element is scanned
+  // independently, so neither a split match nor a complete match hidden by the
+  // joined boundaries can slip through.
   const redaction: Redaction = { count: 0, opaque: new WeakSet(), calls: new WeakSet() };
   if ('input' in wire) {
     for (const item of wire.input)
@@ -1103,8 +1147,9 @@ export function agenticBody(route: 'responses' | 'messages', raw: unknown, proje
   wire = redactValue(wire, redaction) as typeof wire;
   if (route === 'responses') openaiAgentic.parse({ ...wire, project });
   else anthropicAgentic.parse({ ...wire, project });
-  if (Buffer.byteLength(JSON.stringify(wire), 'utf8') > WIRE_CAP_BYTES)
-    throw new UnapprovedContext();
+  const serialized = JSON.stringify(wire);
+  if (scanSecretSpans(serialized).length) throw new UnapprovedContext();
+  if (Buffer.byteLength(serialized, 'utf8') > WIRE_CAP_BYTES) throw new UnapprovedContext();
   if (redaction.count) console.error('agentic redacted ' + redaction.count + ' matches');
   return { project, wire };
 }
