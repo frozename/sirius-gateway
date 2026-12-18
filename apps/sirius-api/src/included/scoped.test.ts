@@ -1525,6 +1525,18 @@ const reasoningOf = (body: Fixture) =>
   body.input.find((i) => i.type === 'reasoning') as unknown as Reasoning;
 const fakeThinkingSignature = 'ZmFrZS1zaWduYXR1cmUtZmFrZS1zaWduYXR1cmU=';
 const fakeRedactedData = 'ZmFrZS1yZWRhY3RlZC1kYXRh';
+const expectThinkingPlacement = (run: (raw: unknown) => unknown, body: unknown) => {
+  let error: unknown;
+  try {
+    run(body);
+  } catch (e) {
+    error = e;
+  }
+  expect(error).toBeDefined();
+  expect(error).not.toBeInstanceOf(UnapprovedContext);
+  const issues = (error as { issues?: { message?: unknown }[] }).issues;
+  expect(issues?.some((issue) => issue.message === 'thinking placement')).toBe(true);
+};
 
 for (const route of ['responses', 'messages'] as const) {
   test(route + ' agentic seat accepts a Pi read, read, edit loop on every turn', async () => {
@@ -1581,6 +1593,95 @@ test('messages agentic forwards replayed redacted thinking byte-identical', asyn
   expect(JSON.stringify(wire)).toContain(fakeRedactedData);
 });
 
+test('messages agentic forwards two replayed thinking blocks byte-identical', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  const content = body.messages[5]!.content;
+  content.splice(1, 0, {
+    type: 'thinking',
+    thinking: 'compare the edit order',
+    signature: 'c2Vjb25kLXNpZ25hdHVyZQ==',
+  });
+  expect(content.map((b) => b.type)).toEqual(['thinking', 'thinking', 'tool_use', 'tool_use']);
+  const replayedBytes = JSON.stringify(content.slice(0, 2));
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const forwarded = messagesOf(wire)[5]!.content;
+  expect(forwarded.map((b) => b.type)).toEqual(['thinking', 'thinking', 'tool_use', 'tool_use']);
+  expect(JSON.stringify(forwarded.slice(0, 2))).toBe(replayedBytes);
+});
+
+test('messages agentic forwards mixed replayed thinking blocks byte-identical', async () => {
+  for (const redactedFirst of [false, true]) {
+    const body = structuredClone(await editTurn('messages', 4));
+    const content = body.messages[5]!.content;
+    const signed = {
+      type: 'thinking',
+      thinking: 'weigh the edit',
+      signature: 'bWl4ZWQtc2lnbmF0dXJl',
+    };
+    const opaque = { type: 'redacted_thinking', data: 'bWl4ZWQtcmVkYWN0ZWQtZGF0YQ' };
+    content.splice(0, 1, ...(redactedFirst ? [opaque, signed] : [signed, opaque]));
+    expect(content.slice(0, 2).map((b) => b.type)).toEqual(
+      redactedFirst ? ['redacted_thinking', 'thinking'] : ['thinking', 'redacted_thinking'],
+    );
+    const replayedBytes = JSON.stringify(content.slice(0, 2));
+    const { wire } = agenticBody('messages', body, ['approved-project']);
+    const forwarded = messagesOf(wire)[5]!.content;
+    expect(JSON.stringify(forwarded.slice(0, 2))).toBe(replayedBytes);
+  }
+});
+
+test('messages agentic admits eight leading thinking blocks and refuses nine', async () => {
+  const t4 = await editTurn('messages', 4);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  const build = (count: number) => {
+    const body = structuredClone(t4);
+    const blocks = Array.from({ length: count }, (_, index) => ({
+      type: 'thinking',
+      thinking: 'step ' + index,
+      signature: 'c2lnbmF0dXJlLXN0ZXAt' + index,
+    }));
+    body.messages[5]!.content.splice(0, 1, ...blocks);
+    return body;
+  };
+  const eight = build(8);
+  const replayedBytes = JSON.stringify(eight.messages[5]!.content.slice(0, 8));
+  const { wire } = run(eight);
+  const forwarded = messagesOf(wire)[5]!.content;
+  expect(forwarded.slice(0, 8).map((b) => b.type)).toEqual(
+    Array.from({ length: 8 }, () => 'thinking'),
+  );
+  expect(JSON.stringify(forwarded.slice(0, 8))).toBe(replayedBytes);
+  expectThinkingPlacement(run, build(9));
+});
+
+test('messages agentic refuses thinking outside the leading replayed run', async () => {
+  const t1 = await editTurn('messages', 1);
+  const t4 = await editTurn('messages', 4);
+  const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
+  const thinking = () => ({
+    type: 'thinking',
+    thinking: '',
+    signature: fakeThinkingSignature,
+  });
+  const afterText = structuredClone(t4);
+  const textFirst = afterText.messages[5]!.content;
+  textFirst.splice(0, 1, { type: 'text', text: 'working' }, textFirst[0]!);
+  expectThinkingPlacement(run, afterText);
+  const afterCall = structuredClone(t4);
+  const callFirst = afterCall.messages[5]!.content;
+  callFirst.push(callFirst.shift()!);
+  expectThinkingPlacement(run, afterCall);
+  const noCalls = structuredClone(t1);
+  noCalls.messages.push(
+    { role: 'assistant', content: [thinking(), thinking()] },
+    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
+  );
+  expectThinkingPlacement(run, noCalls);
+  const user = structuredClone(t4);
+  user.messages[0]!.content.unshift(thinking());
+  expectThinkingPlacement(run, user);
+});
+
 test('messages agentic refuses secret-shaped opaque replay bytes before reservation', async () => {
   const t4 = await editTurn('messages', 4);
   const opaque = 'sk-' + 's'.repeat(20);
@@ -1590,6 +1691,21 @@ test('messages agentic refuses secret-shaped opaque replay bytes before reservat
   const redacted = structuredClone(t4);
   redacted.messages[5]!.content[0] = { type: 'redacted_thinking', data: opaque };
   expect(() => agenticBody('messages', redacted, ['approved-project'])).toThrow(UnapprovedContext);
+});
+
+test('messages agentic refuses secret-shaped bytes beyond the first replayed thinking block', async () => {
+  const t4 = await editTurn('messages', 4);
+  const opaque = 'sk-' + 's'.repeat(20);
+  const blocks = [
+    { type: 'thinking', thinking: 'clean', signature: opaque },
+    { type: 'thinking', thinking: 'plan ' + 'Bearer ' + 'x'.repeat(24), signature: 'clean' },
+    { type: 'redacted_thinking', data: opaque },
+  ];
+  for (const block of blocks) {
+    const body = structuredClone(t4);
+    body.messages[5]!.content.splice(1, 0, block);
+    expect(() => agenticBody('messages', body, ['approved-project'])).toThrow(UnapprovedContext);
+  }
 });
 
 test('messages agentic refuses credential-shaped thinking text before reservation', async () => {
