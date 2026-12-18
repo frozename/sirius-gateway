@@ -4,6 +4,7 @@ import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledge
 import { bound } from '@sirius/policy/credits/pricing';
 import { approvedBody, digest, equalHash, ledgerPath, loadIncluded, type Provider } from './config';
 import { Observation, prepare } from './native';
+import { SimpleStore, simplePath } from './simple';
 import { createHash } from 'node:crypto';
 
 function refuse(status = 503, code = 'included_unavailable') {
@@ -76,11 +77,305 @@ async function logUpstreamError(response: Response) {
   );
 }
 
+async function simpleUpstreamErrorType(response: Response) {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (size < 4096) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const remaining = 4096 - size;
+        chunks.push(value.slice(0, remaining));
+        size += Math.min(value.length, remaining);
+        if (value.length >= remaining) break;
+      }
+    } catch {
+      // Partial error bodies are bounded and never fatal to the refusal path.
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString());
+    if (parsed && typeof parsed === 'object' && 'error' in parsed) {
+      const error = (parsed as { error: unknown }).error;
+      if (error && typeof error === 'object') {
+        const type = (error as { type?: unknown }).type;
+        if (typeof type === 'string') return type.slice(0, 64);
+      }
+    }
+  } catch {
+    // Non-JSON and truncated upstream error bodies have no loggable type.
+  }
+  return undefined;
+}
+
+function errorName(error: unknown) {
+  if (error && typeof error === 'object' && 'name' in error) {
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === 'string' && name) return name.slice(0, 64);
+  }
+  return 'Error';
+}
+
+interface SimpleReservation {
+  pool: string;
+  estimate: bigint;
+  finished: boolean;
+}
+
+type SimpleOutcome =
+  | { type: 'settle'; actual: bigint }
+  | { type: 'release'; reason: string; status?: number; errorType?: string }
+  | { type: 'unknown'; reason: string };
+
 @Injectable()
 export class IncludedService {
   // Production destinations are fixed. Only loopback test harnesses override this seam.
   protected send(url: string, init: RequestInit) {
     return fetch(url, init);
+  }
+
+  private static simpleActive = new Map<string, SimpleReservation>();
+
+  private simpleState(store: SimpleStore, pool: string) {
+    const state = store.status(pool);
+    const active = IncludedService.simpleActive.get(pool);
+    const held = active && !active.finished ? active.estimate : 0n;
+    const remaining = BigInt(state.capNanos) - BigInt(state.spentNanos) - held;
+    return {
+      available: !state.paused && !active && remaining > 0n,
+      usableNanos: String(remaining > 0n ? remaining : 0n),
+      heldNanos: String(held),
+      spentNanos: state.spentNanos,
+      externalNanos: '0',
+      marginNanos: '0',
+      grantNanos: state.capNanos,
+      expiresAt: 0,
+      evidenceUntil: 0,
+      capNanos: state.capNanos,
+      paused: state.paused,
+      simple: true,
+    };
+  }
+
+  private beginSimple(store: SimpleStore, pool: string, estimate: bigint) {
+    const state = store.status(pool);
+    if (state.paused) {
+      store.record(pool, 'pause-refused', { reservedNanos: String(estimate) });
+      return refuse(503, 'pool_paused');
+    }
+    if (IncludedService.simpleActive.has(pool)) {
+      store.record(pool, 'busy-refused', { reservedNanos: String(estimate) });
+      return refuse(409, 'pool_busy');
+    }
+    if (BigInt(state.spentNanos) + estimate > BigInt(state.capNanos)) {
+      store.record(pool, 'cap-refused', {
+        reservedNanos: String(estimate),
+        spentNanos: state.spentNanos,
+        capNanos: state.capNanos,
+      });
+      return refuse(429, 'pool_cap_reached');
+    }
+    const reservation: SimpleReservation = { pool, estimate, finished: false };
+    IncludedService.simpleActive.set(pool, reservation);
+    return reservation;
+  }
+
+  private finishSimple(store: SimpleStore, reservation: SimpleReservation, outcome: SimpleOutcome) {
+    if (reservation.finished) return;
+    reservation.finished = true;
+    try {
+      if (outcome.type === 'settle') {
+        store.charge(reservation.pool, outcome.actual, 'settle', {
+          reservedNanos: String(reservation.estimate),
+          actualNanos: String(outcome.actual),
+        });
+      } else if (outcome.type === 'unknown') {
+        store.charge(reservation.pool, reservation.estimate, 'charge-estimate', {
+          reservedNanos: String(reservation.estimate),
+          reason: outcome.reason,
+        });
+        console.error(
+          'simple pool unknown outcome pool=' +
+            JSON.stringify(reservation.pool) +
+            ' reason=' +
+            JSON.stringify(outcome.reason),
+        );
+      } else {
+        store.record(reservation.pool, 'release', {
+          reason: outcome.reason,
+          ...(outcome.status === undefined ? {} : { status: outcome.status }),
+          ...(outcome.errorType === undefined ? {} : { errorType: outcome.errorType }),
+        });
+      }
+    } finally {
+      if (IncludedService.simpleActive.get(reservation.pool) === reservation)
+        IncludedService.simpleActive.delete(reservation.pool);
+    }
+  }
+
+  private async forwardSimple(options: {
+    store: SimpleStore;
+    pool: string;
+    estimate: bigint;
+    url: string;
+    headers: Record<string, string>;
+    wire: string;
+    stream: boolean;
+    model: string;
+    max: number;
+    signal: AbortSignal;
+    transferred: () => void;
+  }): Promise<Response> {
+    const admitted = this.beginSimple(options.store, options.pool, options.estimate);
+    if (admitted instanceof Response) return admitted;
+    const reservation = admitted;
+    const finish = (outcome: SimpleOutcome) =>
+      this.finishSimple(options.store, reservation, outcome);
+    const abort = AbortSignal.any([options.signal, AbortSignal.timeout(90000)]);
+    let response: Response;
+    try {
+      response = await this.send(options.url, {
+        method: 'POST',
+        headers: options.headers,
+        body: options.wire,
+        signal: abort,
+        redirect: 'error',
+      });
+    } catch (error) {
+      const type = errorName(error);
+      console.error('simple upstream transport error type=' + JSON.stringify(type));
+      finish({ type: 'release', reason: 'transport_error', errorType: type });
+      return refuse();
+    }
+    if (abort.aborted) {
+      await response.body?.cancel().catch(() => {});
+      console.error('simple upstream transport error type="AbortError"');
+      finish({ type: 'release', reason: 'transport_error', errorType: 'AbortError' });
+      return refuse();
+    }
+    if (response.status < 200 || response.status >= 300) {
+      const type = await simpleUpstreamErrorType(response);
+      console.error(
+        'simple upstream status ' +
+          response.status +
+          (type ? ' error.type=' + JSON.stringify(type) : ''),
+      );
+      finish({
+        type: 'release',
+        reason: 'upstream_status',
+        status: response.status,
+        ...(type === undefined ? {} : { errorType: type }),
+      });
+      return response.status === 429
+        ? refuse(429, 'provider_limited')
+        : refuse(502, 'upstream_unconfirmed');
+    }
+    if (!response.body) {
+      finish({ type: 'unknown', reason: 'missing_body' });
+      return refuse();
+    }
+    const type = response.headers.get('content-type')?.split(';')[0]?.trim();
+    const meter = new Observation(options.model, options.max);
+    if (!options.stream) {
+      if (type !== 'application/json') {
+        await response.body.cancel().catch(() => {});
+        finish({ type: 'unknown', reason: 'invalid_content_type' });
+        return refuse(502);
+      }
+      try {
+        const bytes = await bounded(response);
+        meter.json(JSON.parse(bytes.toString()));
+        const actual = meter.finish();
+        finish({ type: 'settle', actual });
+        return new Response(bytes, {
+          headers: { 'content-type': 'application/json' },
+        });
+      } catch {
+        finish({ type: 'unknown', reason: 'missing_usage' });
+        return refuse();
+      }
+    }
+    if (type !== 'text/event-stream') {
+      await response.body.cancel().catch(() => {});
+      finish({ type: 'unknown', reason: 'invalid_content_type' });
+      return refuse(502);
+    }
+    const reader = response.body.getReader();
+    let size = 0,
+      closed = false;
+    const terminal: Uint8Array[] = [];
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      abort.removeEventListener('abort', onAbort);
+      try {
+        if (!reservation.finished) {
+          if (size > 0) finish({ type: 'unknown', reason: 'stream_cut' });
+          else
+            finish({
+              type: 'release',
+              reason: 'stream_closed_before_bytes',
+              errorType: 'StreamClosed',
+            });
+        }
+      } finally {
+        options.store.close();
+      }
+    };
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+      close();
+    };
+    abort.addEventListener('abort', onAbort, { once: true });
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (closed) throw Error('aborted');
+            if (done) {
+              let actual: bigint;
+              try {
+                actual = meter.finish();
+              } catch {
+                finish({ type: 'unknown', reason: 'missing_usage' });
+                throw Error('incomplete usage');
+              }
+              finish({ type: 'settle', actual });
+              for (const bytes of terminal) controller.enqueue(bytes);
+              controller.close();
+              close();
+              return;
+            }
+            size += value.length;
+            if (size > 16777216) throw Error('response too large');
+            meter.feed(value);
+            if (meter.terminal) {
+              terminal.push(value);
+              continue;
+            }
+            controller.enqueue(value);
+            return;
+          }
+        } catch {
+          close();
+          await reader.cancel().catch(() => {});
+          controller.error(Error('incomplete managed stream'));
+        }
+      },
+      async cancel() {
+        close();
+        await reader.cancel().catch(() => {});
+      },
+    });
+    options.transferred();
+    return new Response(stream, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
   }
 
   async handle(
@@ -92,7 +387,16 @@ export class IncludedService {
   ): Promise<Response> {
     if (process.env.SIRIUS_INCLUDED_ENABLE !== '1') return refuse();
     let ledger: Ledger | undefined;
+    let simpleDb: SimpleStore | undefined;
     let transferred = false;
+    const getLedger = () => {
+      if (!ledger) ledger = new Ledger(ledgerPath());
+      return ledger;
+    };
+    const getSimple = () => {
+      if (!simpleDb) simpleDb = new SimpleStore(simplePath());
+      return simpleDb;
+    };
     try {
       const { providers, clients, manifestHash } = loadIncluded();
       const statusToken = process.env.SIRIUS_INCLUDED_STATUS_TOKEN?.trim();
@@ -100,26 +404,32 @@ export class IncludedService {
       const admin = statusToken && equalHash(token, digest(statusToken));
       if (!token || (admin && client) || (route === 'status' ? !admin : !client))
         return refuse(401, 'unauthorized');
-      ledger = new Ledger(ledgerPath());
+      if (!providers.some((p) => p.mode === 'SIMPLE_CAP')) getLedger();
       if (route === 'status' || route === 'capacity') {
         const pools = providers.map((p) => {
-          const state = ledger!.status(
-            p.poolId,
-            p.generation,
-            manifestHash,
-            p.kind,
-            digest(secret(p) ?? ''),
-            client
+          const stateFor = (c?: (typeof clients)[number]) => {
+            const quota = c
               ? {
-                  consumer: client.name,
-                  conservative: client.classification === 'project-source',
-                  background: client.background === true,
-                  limit: BigInt(client.limitNanos),
+                  consumer: c.name,
+                  conservative: c.classification === 'project-source',
+                  background: c.background === true,
+                  limit: BigInt(c.limitNanos),
                   maxActive: p.maxActive,
                   conservativeConcurrency: p.conservativeConcurrency,
                 }
-              : undefined,
-          );
+              : undefined;
+            return p.mode === 'SIMPLE_CAP'
+              ? this.simpleState(getSimple(), p.poolId)
+              : getLedger().status(
+                  p.poolId,
+                  p.generation,
+                  manifestHash,
+                  p.kind,
+                  digest(secret(p) ?? ''),
+                  quota,
+                );
+          };
+          const state = stateFor(client);
           const available = state.available && p.mode !== 'DISABLED' && !!secret(p);
           const availableModelIds = available
             ? p.models.flatMap((m) =>
@@ -129,27 +439,11 @@ export class IncludedService {
                       !c.aliases.includes(resource) ||
                       (c.classification === 'public' &&
                         !c.approvals.some(
-                          (a) => a.resource === resource && ledger!.unused(c.name, a.digest),
+                          (a) => a.resource === resource && getLedger().unused(c.name, a.digest),
                         ))
                     )
                       return false;
-                    const scoped = client
-                      ? state
-                      : ledger!.status(
-                          p.poolId,
-                          p.generation,
-                          manifestHash,
-                          p.kind,
-                          digest(secret(p) ?? ''),
-                          {
-                            consumer: c.name,
-                            conservative: c.classification === 'project-source',
-                            background: c.background === true,
-                            limit: BigInt(c.limitNanos),
-                            maxActive: p.maxActive,
-                            conservativeConcurrency: p.conservativeConcurrency,
-                          },
-                        );
+                    const scoped = client ? state : stateFor(c);
                     return (
                       scoped.available &&
                       BigInt(scoped.usableNanos) >= bound(m.upstreamModelId, c.maxOutput)
@@ -172,10 +466,18 @@ export class IncludedService {
         });
         if (route === 'status') return Response.json({ schemaVersion: 1, pools });
         const resources = providers.flatMap((p, i) => {
-          const report = ledger!.audit(p.poolId);
-          const open = ('openAttempts' in report ? report.openAttempts : 0) ?? 0;
-          // Report the same effective slot count the ledger admits against.
-          const slots = effectiveSlots(p, client!.classification === 'project-source');
+          const report = p.mode === 'SIMPLE_CAP' ? undefined : getLedger().audit(p.poolId);
+          const open =
+            p.mode === 'SIMPLE_CAP'
+              ? IncludedService.simpleActive.has(p.poolId)
+                ? 1
+                : 0
+              : (report && 'openAttempts' in report ? report.openAttempts : 0) || 0;
+          // Report the same slot count admission will enforce.
+          const slots =
+            p.mode === 'SIMPLE_CAP'
+              ? 1
+              : effectiveSlots(p, client!.classification === 'project-source');
           return p.models.flatMap((m) =>
             m.publicModelIds
               .filter((id) => client!.aliases.includes(id))
@@ -192,10 +494,7 @@ export class IncludedService {
                   availability: available ? 'available' : 'unavailable',
                   maxConcurrency: slots,
                   freeSlots: available
-                    ? Math.min(
-                        Math.max(0, slots - open),
-                        Number(BigInt(state.usableNanos) / hold),
-                      )
+                    ? Math.min(Math.max(0, slots - open), Number(BigInt(state.usableNanos) / hold))
                     : 0,
                   eligibleForBackgroundWork: available && client!.background === true,
                 };
@@ -217,9 +516,12 @@ export class IncludedService {
         p.models.some((m) => m.publicModelIds.includes(body.model as string)),
       );
       const scoped = client.classification === 'project-source';
+      const simple = provider?.mode === 'SIMPLE_CAP';
       if (
         !provider ||
-        provider.mode !== (scoped ? 'CONSERVATIVE_INCLUDED_ONLY' : 'STRICT_INCLUDED_ONLY')
+        (simple && !scoped) ||
+        (!simple &&
+          provider.mode !== (scoped ? 'CONSERVATIVE_INCLUDED_ONLY' : 'STRICT_INCLUDED_ONLY'))
       )
         return refuse();
       const binding = provider.models.find((m) => m.publicModelIds.includes(body.model as string))!;
@@ -269,25 +571,44 @@ export class IncludedService {
         headers['x-api-key'] = apiKey;
         headers['anthropic-version'] = '2023-06-01';
       }
-      const id = ledger.reserve({
-        kind: provider.kind,
-        credentialHash: digest(apiKey),
-        poolId: provider.poolId,
-        generation: provider.generation,
-        manifestHash,
-        model,
-        key: requestHash,
-        ...(approved ? { project: approved.project } : {}),
-        consumer: client.name,
-        conservative: client.classification === 'project-source',
-        digest: digest(payload.wire),
-        cap: bound(model, payload.max),
-        limit: BigInt(client.limitNanos),
-        background: client.background === true,
-      }, {
-        maxActive: provider.maxActive,
-        conservativeConcurrency: provider.conservativeConcurrency,
-      });
+      if (provider.mode === 'SIMPLE_CAP')
+        return await this.forwardSimple({
+          store: getSimple(),
+          pool: provider.poolId,
+          estimate: bound(model, payload.max),
+          url,
+          headers,
+          wire: payload.wire,
+          stream: payload.stream,
+          model,
+          max: payload.max,
+          signal,
+          transferred: () => {
+            transferred = true;
+          },
+        });
+      const id = getLedger().reserve(
+        {
+          kind: provider.kind,
+          credentialHash: digest(apiKey),
+          poolId: provider.poolId,
+          generation: provider.generation,
+          manifestHash,
+          model,
+          key: requestHash,
+          ...(approved ? { project: approved.project } : {}),
+          consumer: client.name,
+          conservative: client.classification === 'project-source',
+          digest: digest(payload.wire),
+          cap: bound(model, payload.max),
+          limit: BigInt(client.limitNanos),
+          background: client.background === true,
+        },
+        {
+          maxActive: provider.maxActive,
+          conservativeConcurrency: provider.conservativeConcurrency,
+        },
+      );
       if (!id) return refuse(409, 'admission_refused');
       const abort = AbortSignal.any([signal, AbortSignal.timeout(90000)]);
       const response = await this.send(url, {
@@ -310,7 +631,7 @@ export class IncludedService {
       if (!response.body) return refuse(502, 'upstream_unconfirmed');
       const type = response.headers.get('content-type')?.split(';')[0]?.trim();
       const meter = new Observation(model, payload.max);
-      const db = ledger;
+      const db = getLedger();
       const proof = createHash('sha256');
       if (!payload.stream) {
         if (type !== 'application/json') {
@@ -385,7 +706,13 @@ export class IncludedService {
     } catch {
       return refuse();
     } finally {
-      if (!transferred) ledger?.close();
+      if (!transferred) {
+        try {
+          ledger?.close();
+        } finally {
+          simpleDb?.close();
+        }
+      }
     }
   }
 }

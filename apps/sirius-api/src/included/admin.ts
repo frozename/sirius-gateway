@@ -4,8 +4,39 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import { hash, identifier, Ledger, grantSchema, nanos } from '@sirius/policy/credits/ledger';
 import { approvedBody, digest, ledgerPath, loadIncluded } from './config';
+import { parseSimpleAmount, SimpleStore, simplePath } from './simple';
+
+function simpleAdmin(args: string[]) {
+  const [sub, pool, amount, ...extra] = args;
+  if (!sub || extra.length) throw Error('invalid simple command');
+  if (sub === 'status') {
+    if (amount !== undefined) throw Error('invalid simple command');
+  } else if (sub === 'pause' || sub === 'resume') {
+    if (!pool || amount !== undefined) throw Error('invalid simple command');
+  } else if (sub === 'set-cap' || sub === 'add') {
+    if (!pool || amount === undefined) throw Error('invalid simple command');
+  } else throw Error('invalid simple command');
+  const pools = loadIncluded()
+    .providers.filter((p) => p.mode === 'SIMPLE_CAP')
+    .map((p) => p.poolId);
+  const target = pool === undefined ? undefined : identifier.parse(pool);
+  if (target && !pools.includes(target)) return false;
+  const value = amount === undefined ? undefined : parseSimpleAmount(amount);
+  const db = new SimpleStore(simplePath());
+  try {
+    if (sub === 'set-cap') db.setCap(target!, value!);
+    else if (sub === 'add') db.addCap(target!, value!);
+    else if (sub === 'pause') db.setPaused(target!, true);
+    else if (sub === 'resume') db.setPaused(target!, false);
+    if (target) return db.status(target);
+    return pools.map((id) => db.status(id));
+  } finally {
+    db.close();
+  }
+}
 
 export function admin([cmd, target, ...rest]: string[], input?: unknown): unknown {
+  if (cmd === 'simple') return simpleAdmin(target === undefined ? [] : [target, ...rest]);
   if (rest.length) throw Error('unexpected arguments');
   if (cmd === 'body') return digest(JSON.stringify(approvedBody(input)));
   if (cmd === 'manifest') return loadIncluded().manifestHash;
@@ -101,8 +132,8 @@ export function admin([cmd, target, ...rest]: string[], input?: unknown): unknow
 
 if (import.meta.main) {
   process.umask(0o077);
+  const args = process.argv.slice(2);
   try {
-    const args = process.argv.slice(2);
     const result = admin(
       args,
       [
@@ -132,7 +163,9 @@ if (import.meta.main) {
     }
   } catch {
     console.error(
-      'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
+      args[0] === 'simple'
+        ? 'Simple pool administration refused. Check command, inventory, amount and protected database path.'
+        : 'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
     );
     process.exitCode = 1;
   }
