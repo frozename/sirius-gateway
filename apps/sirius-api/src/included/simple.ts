@@ -12,6 +12,13 @@ const reservationState = z.enum(['open', 'settled', 'released']);
 
 export const SIMPLE_APPLICATION_ID = 0x53494d50;
 
+/** Concurrent open reservations one simple pool admits; each holds its estimate against the cap. */
+export function simpleMaxActive(): number {
+  const raw = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  const value = raw === undefined ? 1 : Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= 32 ? value : 1;
+}
+
 function canonicalTarget(file: string) {
   let current = resolve(file);
   for (let depth = 0; depth < 40; depth++) {
@@ -379,7 +386,7 @@ export class SimpleStore {
         if (row.paused) return refuse('paused', 'pause-refused', {});
         const open = this.openReservationRows(id);
         const held = open.reduce((total, item) => total + BigInt(item.estimateNanos), 0n);
-        if (open.length)
+        if (open.length >= simpleMaxActive())
           return refuse('busy', 'busy-refused', {
             heldNanos: String(held),
             openReservations: open.length,
