@@ -1630,6 +1630,67 @@ test('messages agentic forwards mixed replayed thinking blocks byte-identical', 
   }
 });
 
+test('messages agentic forwards replayed thinking, text, and tool use byte-identical', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  const content = body.messages[5]!.content;
+  const [thinkingBlock, firstCall] = content;
+  content.splice(
+    0,
+    content.length,
+    thinkingBlock!,
+    { type: 'text', text: 'working' },
+    firstCall!,
+  );
+  body.messages[6]!.content.splice(1, 1);
+  expect(content.map((b) => b.type)).toEqual(['thinking', 'text', 'tool_use']);
+  const replayedBytes = JSON.stringify(content);
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const forwarded = messagesOf(wire)[5]!.content;
+  expect(forwarded.map((b) => b.type)).toEqual(['thinking', 'text', 'tool_use']);
+  expect(JSON.stringify(forwarded)).toBe(replayedBytes);
+});
+
+test('messages agentic admits text throughout assistant content after replayed thinking', async () => {
+  const body = structuredClone(await editTurn('messages', 4));
+  const content = body.messages[5]!.content;
+  const [firstThinking, firstCall, secondCall] = content;
+  const secondThinking = {
+    type: 'thinking',
+    thinking: 'compare the edit order',
+    signature: 'c2Vjb25kLXNpZ25hdHVyZQ==',
+  };
+  content.splice(
+    0,
+    content.length,
+    firstThinking!,
+    secondThinking,
+    { type: 'text', text: 'choose the edit' },
+    firstCall!,
+    { type: 'text', text: 'then apply it' },
+    secondCall!,
+  );
+  expect(content.map((b) => b.type)).toEqual([
+    'thinking',
+    'thinking',
+    'text',
+    'tool_use',
+    'text',
+    'tool_use',
+  ]);
+  const replayedBytes = JSON.stringify(content);
+  const { wire } = agenticBody('messages', body, ['approved-project']);
+  const forwarded = messagesOf(wire)[5]!.content;
+  expect(forwarded.map((b) => b.type)).toEqual([
+    'thinking',
+    'thinking',
+    'text',
+    'tool_use',
+    'text',
+    'tool_use',
+  ]);
+  expect(JSON.stringify(forwarded)).toBe(replayedBytes);
+});
+
 test('messages agentic admits eight leading thinking blocks and refuses nine', async () => {
   const t4 = await editTurn('messages', 4);
   const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
@@ -1665,17 +1726,49 @@ test('messages agentic refuses thinking outside the leading replayed run', async
   });
   const afterText = structuredClone(t4);
   const textFirst = afterText.messages[5]!.content;
-  textFirst.splice(0, 1, { type: 'text', text: 'working' }, textFirst[0]!);
+  const [leadingBlock, firstCall] = textFirst;
+  textFirst.splice(
+    0,
+    textFirst.length,
+    { type: 'text', text: 'working' },
+    leadingBlock!,
+    firstCall!,
+  );
+  afterText.messages[6]!.content.splice(1, 1);
+  expect(textFirst.map((b) => b.type)).toEqual(['text', 'thinking', 'tool_use']);
   expectThinkingPlacement(run, afterText);
   const afterCall = structuredClone(t4);
   const callFirst = afterCall.messages[5]!.content;
   callFirst.push(callFirst.shift()!);
   expectThinkingPlacement(run, afterCall);
+  const splitRun = structuredClone(t4);
+  const splitContent = splitRun.messages[5]!.content;
+  const [splitLeadingBlock, splitFirstCall] = splitContent;
+  splitContent.splice(
+    0,
+    splitContent.length,
+    splitLeadingBlock!,
+    { type: 'text', text: 'working' },
+    thinking(),
+    splitFirstCall!,
+  );
+  splitRun.messages[6]!.content.splice(1, 1);
+  expect(splitContent.map((b) => b.type)).toEqual([
+    'thinking',
+    'text',
+    'thinking',
+    'tool_use',
+  ]);
+  expectThinkingPlacement(run, splitRun);
   const noCalls = structuredClone(t1);
   noCalls.messages.push(
-    { role: 'assistant', content: [thinking(), thinking()] },
+    {
+      role: 'assistant',
+      content: [thinking(), { type: 'text', text: 'working' }],
+    },
     { role: 'user', content: [{ type: 'text', text: 'continue' }] },
   );
+  expect(noCalls.messages[1]!.content.map((b) => b.type)).toEqual(['thinking', 'text']);
   expectThinkingPlacement(run, noCalls);
   const user = structuredClone(t4);
   user.messages[0]!.content.unshift(thinking());
@@ -1768,16 +1861,6 @@ test('messages agentic admits replayed thinking only first and ahead of tool use
   const run = (raw: unknown) => agenticBody('messages', raw, ['approved-project']);
   const thinking = { type: 'thinking', thinking: '', signature: fakeThinkingSignature };
   const redacted = { type: 'redacted_thinking', data: fakeRedactedData };
-  const expectShapeRefusal = (body: unknown) => {
-    let error: unknown;
-    try {
-      run(body);
-    } catch (e) {
-      error = e;
-    }
-    expect(error).toBeDefined();
-    expect(error).not.toBeInstanceOf(UnapprovedContext);
-  };
   // A thinking-only assistant turn has no tool_use for the replayed block to
   // precede, even though the surrounding conversation otherwise alternates.
   for (const block of [thinking, redacted]) {
@@ -1786,27 +1869,27 @@ test('messages agentic admits replayed thinking only first and ahead of tool use
       { role: 'assistant', content: [block] },
       { role: 'user', content: [{ type: 'text', text: 'continue' }] },
     );
-    expectShapeRefusal(alone);
+    expectThinkingPlacement(run, alone);
   }
   // Moving the block behind ordinary assistant text is outside the replayed
   // shape even when the tool calls and results remain paired.
   const behindText = structuredClone(t4);
   const content = behindText.messages[5]!.content;
   content.splice(0, 1, { type: 'text', text: 'working' }, content[0]!);
-  expectShapeRefusal(behindText);
+  expectThinkingPlacement(run, behindText);
   const redactedBehindText = structuredClone(t4);
   redactedBehindText.messages[5]!.content[0] = redacted;
   const moved = redactedBehindText.messages[5]!.content;
   moved.splice(0, 1, { type: 'text', text: 'working' }, moved[0]!);
-  expectShapeRefusal(redactedBehindText);
-  // Text inside or after the tool-call run is outside the replay shape even
-  // when the block itself remains first.
+  expectThinkingPlacement(run, redactedBehindText);
+  // Text after the leading run remains ordinary assistant content anywhere in
+  // the turn, including inside or after the tool calls.
   const interleaved = structuredClone(t4);
-  interleaved.messages[5]!.content.splice(1, 0, { type: 'text', text: 'working' });
-  expectShapeRefusal(interleaved);
+  interleaved.messages[5]!.content.splice(2, 0, { type: 'text', text: 'working' });
+  expect(() => run(interleaved)).not.toThrow();
   const trailing = structuredClone(t4);
   trailing.messages[5]!.content.push({ type: 'text', text: 'working' });
-  expectShapeRefusal(trailing);
+  expect(() => run(trailing)).not.toThrow();
   expect(() => run(t4)).not.toThrow();
 });
 
