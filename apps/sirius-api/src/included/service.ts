@@ -4,7 +4,7 @@ import { Ledger, effectiveSlots, identifier } from '@sirius/policy/credits/ledge
 import { bound } from '@sirius/policy/credits/pricing';
 import { approvedBody, digest, equalHash, ledgerPath, loadIncluded, type Provider } from './config';
 import { Observation, prepare } from './native';
-import { assertSimpleDatabaseLocation, SimpleStore, simplePath } from './simple';
+import { assertSimpleDatabaseLocation, SimpleStore, simpleMaxActive, simplePath } from './simple';
 import { createHash } from 'node:crypto';
 
 function refuse(status = 503, code = 'included_unavailable') {
@@ -186,7 +186,7 @@ export class IncludedService implements OnModuleDestroy, OnModuleInit {
 
   private simpleState(store: SimpleStore, pool: string) {
     const state = store.status(pool);
-    const open = state.openReservations > 0;
+    const open = state.openReservations >= simpleMaxActive();
     const remaining = BigInt(state.remainingNanos);
     return {
       available: !state.paused && !open && remaining > 0n,
@@ -542,13 +542,11 @@ export class IncludedService implements OnModuleDestroy, OnModuleInit {
           const open =
             p.mode === 'SIMPLE_CAP'
               ? getSimple().openReservations(p.poolId).length
-                ? 1
-                : 0
               : (report && 'openAttempts' in report ? report.openAttempts : 0) || 0;
           // Report the same slot count admission will enforce.
           const slots =
             p.mode === 'SIMPLE_CAP'
-              ? 1
+              ? simpleMaxActive()
               : effectiveSlots(p, client!.classification === 'project-source');
           return p.models.flatMap((m) =>
             m.publicModelIds
