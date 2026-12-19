@@ -511,9 +511,11 @@ const anthropicAgentic = z
     const ids = new Set<string>();
     const resultIds = new Set<string>();
     for (const [i, msg] of list.entries()) {
-      // Anthropic replays thinking only as a contiguous prefix immediately
-      // ahead of the tool calls whose reasoning it carries. A thinking block
-      // in any other position is not a shape Pi can prove it replayed.
+      // Anthropic replays thinking only as a contiguous prefix at the start
+      // of an assistant turn. Ordinary text may appear anywhere after that
+      // prefix, but at least one of the tool calls whose reasoning it carries
+      // must follow; a thinking block anywhere else is not a shape Pi can
+      // prove it replayed.
       let leadingThinking = 0;
       while (
         leadingThinking < msg.content.length &&
@@ -521,12 +523,13 @@ const anthropicAgentic = z
           msg.content[leadingThinking]!.type === 'redacted_thinking')
       )
         leadingThinking++;
+      const afterThinking = msg.content.slice(leadingThinking);
       const replayedThinking =
         msg.role === 'assistant' &&
         leadingThinking > 0 &&
         leadingThinking <= MAX_LEADING_THINKING &&
-        leadingThinking < msg.content.length &&
-        msg.content.slice(leadingThinking).every((b) => b.type === 'tool_use');
+        afterThinking.some((b) => b.type === 'tool_use') &&
+        afterThinking.every((b) => b.type === 'text' || b.type === 'tool_use');
       for (const [position, b] of msg.content.entries())
         if (
           (b.type === 'thinking' || b.type === 'redacted_thinking') &&
