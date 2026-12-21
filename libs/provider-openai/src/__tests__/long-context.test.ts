@@ -121,15 +121,23 @@ test('assistant history stays local when a route falls back to a remote OpenAI p
   }
 });
 
-test('the mixed Qwen4 checkpoint preserves reasoning only on the local Splash route', () => {
-  const body = {
-    model: 'local/Qwen4-35B-A3B-oQ4e-mtp',
-    messages: [{ role: 'assistant' as const, content: '', reasoning_content: 'prior work' }],
-    stream: true,
-    thinking_token_budget: 12288,
-  };
-  const unified = compat.parseChatCompletionRequest(body, 'local');
-  expect(toOpenAiRequest(unified, true)).toEqual(body);
-  expect(toOpenAiRequest(unified)).not.toHaveProperty('thinking_token_budget');
-  expect(toOpenAiRequest(unified).messages[0]).not.toHaveProperty('reasoning_content');
-});
+for (const model of ['local/Qwen4-35B-A3B-oQ4e-mtp', 'Jundot/Qwen4-35B-A3B-oQ4h-mtp']) {
+  test(`${model} preserves reasoning only on the local Splash route`, () => {
+    const body = {
+      model,
+      messages: [
+        {
+          role: 'assistant' as const,
+          content: '',
+          reasoning_content: 'prior work',
+        },
+      ],
+      stream: true,
+      thinking_token_budget: 12288,
+    };
+    const unified = compat.parseChatCompletionRequest(body, 'local');
+    expect(toOpenAiRequest(unified, true)).toEqual(body);
+    expect(toOpenAiRequest(unified)).not.toHaveProperty('thinking_token_budget');
+    expect(toOpenAiRequest(unified).messages[0]).not.toHaveProperty('reasoning_content');
+  });
+}

@@ -177,7 +177,9 @@ export function toCapabilityMatrix(
     providerName === 'openai' &&
     process.env.SIRIUS_QWEN_SPLASH === '1' &&
     info.ownedBy === 'splash' &&
-    (rawId === 'mlx-community/Qwen4-35B-A3B-4bit' || rawId === 'local/Qwen4-35B-A3B-oQ4e-mtp') &&
+    (rawId === 'mlx-community/Qwen4-35B-A3B-4bit' ||
+      rawId === 'local/Qwen4-35B-A3B-oQ4e-mtp' ||
+      rawId === 'Jundot/Qwen4-35B-A3B-oQ4h-mtp') &&
     info.contextWindow === 524288;
   const { canonical, original, hadPrefix } = splash
     ? { canonical: rawId, original: rawId, hadPrefix: false }

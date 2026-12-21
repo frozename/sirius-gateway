@@ -26,3 +26,7 @@ The same loopback configuration supports the mixed-precision Splash target
 `local/Qwen4-35B-A3B-oQ4e-mtp`. It also requires Splash ownership and
 524288 tokens for discovery. Deploy one target at a time so that the
 legacy alias resolves to one model. Both profiles use DFlash2.
+
+The local Splash route also recognizes Jundot/Qwen4-35B-A3B-oQ4h-mtp
+with oQh v2 weights. The Pi alias is unchanged. Check the backend model
+ID to determine the active checkpoint.
