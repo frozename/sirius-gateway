@@ -21,3 +21,8 @@ thinking_token_budget overrides this default. The server determines the
 actual completion length. Saved reasoning uses context space on later
 requests. Other OpenAI targets receive neither the replay field nor
 the Splash thinking budget.
+
+The same loopback configuration supports the mixed-precision Splash target
+`local/Qwen4-35B-A3B-oQ4e-mtp`. It also requires Splash ownership and
+524288 tokens for discovery. Deploy one target at a time so that the
+legacy alias resolves to one model. Both profiles use DFlash2.

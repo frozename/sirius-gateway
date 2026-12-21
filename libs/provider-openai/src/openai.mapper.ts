@@ -45,7 +45,10 @@ function mapMessage(msg: UnifiedMessage, splash: boolean): OpenAiMessage {
 }
 
 export function toOpenAiRequest(unified: UnifiedAiRequest, localSplash = false): OpenAiChatRequest {
-  const splash = localSplash && unified.model === 'mlx-community/Qwen4-35B-A3B-4bit';
+  const splash =
+    localSplash &&
+    (unified.model === 'mlx-community/Qwen4-35B-A3B-4bit' ||
+      unified.model === 'local/Qwen4-35B-A3B-oQ4e-mtp');
   const req: OpenAiChatRequest = {
     model: unified.model,
     messages: unified.messages.map((msg) => mapMessage(msg, splash)),
