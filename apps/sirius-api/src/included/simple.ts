@@ -12,7 +12,16 @@ const reservationState = z.enum(['open', 'settled', 'released']);
 
 export const SIMPLE_APPLICATION_ID = 0x53494d50;
 
-/** Concurrent open reservations one simple pool admits; each holds its estimate against the cap. */
+/**
+ * Concurrent open reservations one simple pool admits; each holds its estimate against the cap.
+ *
+ * Simple pools deliberately ignore the provider's inventory `maxActive`. A
+ * non-default `maxActive` enters the manifest-hash pre-image that every
+ * ledger-backed grant and permit is bound to, so tuning a simple seat there
+ * would invalidate grants for unrelated pools. A simple pool never consults
+ * that manifest, so its concurrency comes from this process-wide knob, which
+ * leaves the hash untouched.
+ */
 export function simpleMaxActive(): number {
   const raw = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
   if (raw === undefined || !/^\d+$/.test(raw)) return 1;
