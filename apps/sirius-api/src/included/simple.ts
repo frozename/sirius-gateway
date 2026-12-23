@@ -15,8 +15,9 @@ export const SIMPLE_APPLICATION_ID = 0x53494d50;
 /** Concurrent open reservations one simple pool admits; each holds its estimate against the cap. */
 export function simpleMaxActive(): number {
   const raw = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
-  const value = raw === undefined ? 1 : Number(raw);
-  return Number.isInteger(value) && value >= 1 && value <= 32 ? value : 1;
+  if (raw === undefined || !/^\d+$/.test(raw)) return 1;
+  const value = Number(raw);
+  return value >= 1 && value <= 32 ? value : 1;
 }
 
 function canonicalTarget(file: string) {

@@ -766,3 +766,24 @@ test('SIRIUS_SIMPLE_MAX_ACTIVE ignores values outside 1..32', () => {
     else process.env.SIRIUS_SIMPLE_MAX_ACTIVE = prior;
   }
 });
+
+test('SIRIUS_SIMPLE_MAX_ACTIVE accepts only plain decimal digits', () => {
+  const prior = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  try {
+    for (const loose of [' 3 ', '3 ', '\t3', '3\n', '+3', '0x3', '0b11', '1e1', '3.0']) {
+      process.env.SIRIUS_SIMPLE_MAX_ACTIVE = loose;
+      expect(simpleMaxActive()).toBe(1);
+    }
+    for (const [raw, value] of [
+      ['1', 1],
+      ['3', 3],
+      ['32', 32],
+    ] as const) {
+      process.env.SIRIUS_SIMPLE_MAX_ACTIVE = raw;
+      expect(simpleMaxActive()).toBe(value);
+    }
+  } finally {
+    if (prior === undefined) delete process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+    else process.env.SIRIUS_SIMPLE_MAX_ACTIVE = prior;
+  }
+});
