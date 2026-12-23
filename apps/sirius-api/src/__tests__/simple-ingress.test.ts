@@ -207,6 +207,12 @@ async function scenario(
       headers: { authorization: 'Bearer ' + token },
       payload,
     });
+  const get = (route: 'status' | 'capacity', token: string) =>
+    server.inject({
+      method: 'GET',
+      url: '/included/v1/' + route,
+      headers: { authorization: 'Bearer ' + token },
+    });
   const cleanup = async () => {
     restoreEnv(old);
     await app.close();
@@ -218,6 +224,7 @@ async function scenario(
     service,
     calls,
     send,
+    get,
     cleanup,
     respondWith(next: () => Response | Promise<Response>) {
       responder = next;
@@ -457,6 +464,107 @@ test('capacity age-recovers a stale simple reservation before reporting slots', 
     ).toHaveLength(1);
   } finally {
     time.restore();
+    await state.cleanup();
+  }
+});
+
+test('SIRIUS_SIMPLE_MAX_ACTIVE=2 reports a free slot beside one open turn and refuses a third', async () => {
+  const state = await scenario();
+  try {
+    // cleanup restores the environment captured before this override.
+    process.env.SIRIUS_SIMPLE_MAX_ACTIVE = '2';
+    const estimate = bound('gpt-6-luna', 1024);
+    // Room for three holds, so a refused third turn is the slot rule, not the cap.
+    expect(admin(['simple', 'set-cap', 'simple-a', String(estimate * 3n) + 'nanos'])).toMatchObject(
+      { capNanos: String(estimate * 3n) },
+    );
+    state.respondWith(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start() {
+              // Never produces bytes, so each admitted turn keeps its reservation open.
+            },
+          }),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    );
+    const open = () =>
+      state.service.handle(
+        'responses',
+        'simple-token',
+        requestBody(1024, 'concurrent turn ' + crypto.randomUUID()),
+        undefined,
+        new AbortController().signal,
+      );
+    const pool = async () => {
+      const response = await state.get('status', process.env.SIRIUS_INCLUDED_STATUS_TOKEN!);
+      expect(response.statusCode).toBe(200);
+      const report = response.json() as { pools: Record<string, unknown>[] };
+      return report.pools.find((entry) => entry.poolId === 'simple-a');
+    };
+    const slot = async () => {
+      const response = await state.get('capacity', 'simple-token');
+      expect(response.statusCode).toBe(200);
+      const report = response.json() as { resources: Record<string, unknown>[] };
+      return report.resources.find((entry) => entry.resource === 'openai-fast');
+    };
+
+    const first = await open();
+    expect(first.status).toBe(200);
+    expect(simpleStatus(state.dir)).toMatchObject({
+      heldNanos: String(estimate),
+      openReservations: 1,
+    });
+    expect(await pool()).toMatchObject({
+      simple: true,
+      available: true,
+      heldNanos: String(estimate),
+      availableModelIds: ['openai-fast'],
+    });
+    expect(await slot()).toMatchObject({
+      availability: 'available',
+      maxConcurrency: 2,
+      freeSlots: 1,
+    });
+
+    const second = await open();
+    expect(second.status).toBe(200);
+    expect(simpleStatus(state.dir).openReservations).toBe(2);
+    expect(await pool()).toMatchObject({
+      available: false,
+      heldNanos: String(estimate * 2n),
+      availableModelIds: [],
+    });
+    expect(await slot()).toMatchObject({
+      availability: 'unavailable',
+      maxConcurrency: 2,
+      freeSlots: 0,
+    });
+
+    const third = await state.send('responses', requestBody(1024, 'third concurrent turn'));
+    expect(third.statusCode).toBe(409);
+    expect(third.json().error.code).toBe('pool_busy');
+    expect(state.calls).toHaveLength(2);
+
+    await first.body!.cancel();
+    expect(simpleStatus(state.dir)).toMatchObject({
+      spentNanos: String(estimate),
+      heldNanos: String(estimate),
+      openReservations: 1,
+    });
+    expect(await slot()).toMatchObject({
+      availability: 'available',
+      maxConcurrency: 2,
+      freeSlots: 1,
+    });
+    await second.body!.cancel();
+    expect(simpleStatus(state.dir)).toMatchObject({
+      spentNanos: String(estimate * 2n),
+      heldNanos: '0',
+      openReservations: 0,
+    });
+  } finally {
     await state.cleanup();
   }
 });
