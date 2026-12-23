@@ -7,6 +7,8 @@ import type {
   UnifiedStreamEvent as SiriusStreamEvent,
   UnifiedEmbeddingRequest as SiriusEmbReq,
   UnifiedEmbeddingResponse as SiriusEmbRes,
+  UnifiedTool as SiriusTool,
+  UnifiedResponseFormat as SiriusResponseFormat,
   ModelInfo as SiriusModelInfo,
   ProviderHealth as SiriusHealth,
   AiProvider,
@@ -269,7 +271,39 @@ function siriusRequestToNova(req: SiriusReq): nova.UnifiedAiRequest {
     ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
     ...(req.stop !== undefined ? { stop: req.stop } : {}),
     ...(req.user !== undefined ? { user: req.user } : {}),
+    ...(req.tools?.length ? { tools: req.tools.map(toolToNova) } : {}),
+    ...(req.toolChoice !== undefined ? { tool_choice: req.toolChoice } : {}),
+    ...(req.responseFormat
+      ? { response_format: responseFormatToNova(req.responseFormat) }
+      : {}),
   };
+}
+
+function toolToNova(tool: SiriusTool): nova.Tool {
+  const fn = tool.function;
+  return {
+    type: 'function',
+    function: {
+      name: fn.name,
+      ...(fn.description !== undefined ? { description: fn.description } : {}),
+      ...(fn.parameters !== undefined ? { parameters: fn.parameters } : {}),
+      ...(fn.strict !== undefined ? { strict: fn.strict } : {}),
+    },
+  };
+}
+
+function responseFormatToNova(format: SiriusResponseFormat): nova.ResponseFormat {
+  if (format.type === 'json_schema' && format.jsonSchema) {
+    const { name, schema, strict } = format.jsonSchema;
+    return {
+      type: 'json_schema',
+      json_schema: { name, schema, ...(strict !== undefined ? { strict } : {}) },
+    };
+  }
+  // A json_schema format without a schema goes on as its bare type, as the
+  // OpenAI adapter sends it, so the upstream rejects it rather than the
+  // reply quietly falling back to free text.
+  return { type: format.type } as nova.ResponseFormat;
 }
 
 function translateContent(
