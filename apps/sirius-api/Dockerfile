@@ -10,7 +10,7 @@
 
 
 # ---------- builder ----------
-FROM oven/bun:1.3.13 AS builder
+FROM oven/bun:1.4.3 AS builder
 
 WORKDIR /build
 
@@ -27,7 +27,7 @@ RUN bun install --frozen-lockfile
 # Run TypeScript directly, matching the package start script.
 
 # ---------- runtime ----------
-FROM oven/bun:1.3.13-slim AS runtime
+FROM oven/bun:1.4.3-slim AS runtime
 
 # Bun base images ship a non-root `bun` user (uid/gid 1000); run as it.
 WORKDIR /app
