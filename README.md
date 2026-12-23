@@ -183,7 +183,9 @@ Two defaults of `@modelcontextprotocol/sdk` apply to the version
   default, writes one line naming the cause to stderr
   (`sirius-mcp: stdio transport closed: …`, never request content) and
   exits 1, so the client sees the session fail rather than a silent
-  exit 0.
+  exit 0. Tool calls already in flight finish and write their audit
+  entries first; work still pending five minutes after the close is
+  treated as hung and the process exits 1 anyway.
 - **Same-origin redirects for HTTP client transports (since SDK 1.32).**
   `StreamableHTTPClientTransport` and `SSEClientTransport` follow a
   redirect only when it keeps the method and stays on the request's
