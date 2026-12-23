@@ -1,3 +1,4 @@
+import { orderEmbeddings } from '@sirius/core';
 import type {
   UnifiedAiRequest,
   UnifiedAiResponse,
@@ -17,7 +18,6 @@ import type {
   OpenAiEmbeddingResponse,
   OpenAiMessage,
 } from './openai.types.js';
-import { orderEmbeddings } from './embedding-order.js';
 
 // ── Unified -> OpenAI ───────────────────────────────────────────────
 
