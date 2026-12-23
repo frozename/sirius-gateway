@@ -4,6 +4,7 @@ import { nova } from '@sirius/core';
 import type {
   UnifiedAiRequest as SiriusReq,
   UnifiedAiResponse as SiriusRes,
+  UnifiedContent as SiriusContent,
   UnifiedStreamEvent as SiriusStreamEvent,
   UnifiedEmbeddingRequest as SiriusEmbReq,
   UnifiedEmbeddingResponse as SiriusEmbRes,
@@ -97,12 +98,13 @@ export class LlamactlAdapter implements AiProvider {
       };
       return;
     }
+    const translate = novaStreamTranslator();
     let errorYielded = false;
     try {
       for await (const ev of stream) {
         if (ev.type === 'error') {
           errorYielded = true;
-          yield novaStreamEventToSirius(ev)!;
+          yield novaStreamErrorToSirius(ev);
           return;
         }
         if (ev.type === 'done') {
@@ -116,8 +118,7 @@ export class LlamactlAdapter implements AiProvider {
           }
           return;
         }
-        const translated = novaStreamEventToSirius(ev);
-        if (translated) yield translated;
+        for (const translated of translate(ev)) yield translated;
       }
       // The iterable ended with no terminal event — same truncation
       // signature as an `eof` completion.
@@ -326,12 +327,11 @@ function translateContent(
 
 function novaResponseToSirius(res: nova.UnifiedAiResponse, providerName: string): SiriusRes {
   const choice = res.choices[0];
-  const content = typeof choice?.message.content === 'string' ? choice.message.content : '';
   return {
     id: res.id,
     model: res.model,
     provider: providerName,
-    content: [{ type: 'text', text: content }],
+    content: novaMessageToContent(choice?.message),
     finishReason: (choice?.finish_reason ?? 'stop') as SiriusRes['finishReason'],
     usage: {
       inputTokens: res.usage?.prompt_tokens ?? 0,
@@ -342,25 +342,84 @@ function novaResponseToSirius(res: nova.UnifiedAiResponse, providerName: string)
   };
 }
 
-function novaStreamEventToSirius(ev: nova.UnifiedStreamEvent): SiriusStreamEvent | null {
-  if (ev.type === 'chunk') {
-    const delta = ev.chunk.choices[0]?.delta.content;
-    if (typeof delta === 'string' && delta.length > 0) {
-      return { type: 'content_delta', delta };
-    }
-    return null;
+/**
+ * The reply text, when there is any, then one tool_call item per call in
+ * reply order: the content the OpenAI adapter builds from the same wire
+ * message.
+ */
+function novaMessageToContent(message: nova.ChatMessage | undefined): SiriusContent[] {
+  const content: SiriusContent[] = [];
+  const text =
+    typeof message?.content === 'string'
+      ? message.content
+      : (message?.content ?? []).map((b) => (b.type === 'text' ? b.text : '')).join('');
+  if (text) content.push({ type: 'text', text });
+  for (const tc of message?.tool_calls ?? []) {
+    content.push({
+      type: 'tool_call',
+      toolCall: {
+        id: tc.id,
+        type: 'function',
+        function: { name: tc.function.name, arguments: tc.function.arguments },
+      },
+    });
   }
-  if (ev.type === 'error') {
-    const out: SiriusStreamEvent = {
-      type: 'error',
-      error: ev.error.message,
-      ...(ev.error.code ? { code: ev.error.code } : {}),
+  return content;
+}
+
+function novaStreamErrorToSirius(
+  ev: Extract<nova.UnifiedStreamEvent, { type: 'error' }>,
+): SiriusStreamEvent {
+  return {
+    type: 'error',
+    error: ev.error.message,
+    ...(ev.error.code ? { code: ev.error.code } : {}),
+  };
+}
+
+/**
+ * Translator for one stream's content and tool-call events. sirius groups
+ * streamed tool calls by index, so the index must name one call for the
+ * whole stream: an indexed delta keeps its index, and a complete call
+ * without one (a whole call inside a chunk, or a nova `tool_call` event)
+ * takes the next index no earlier call has used. Only the first choice is
+ * read, as for content.
+ */
+function novaStreamTranslator(): (
+  ev: Extract<nova.UnifiedStreamEvent, { type: 'chunk' | 'tool_call' }>,
+) => SiriusStreamEvent[] {
+  let nextIndex = 0;
+  const toolCallDelta = (
+    index: number | null | undefined,
+    id: string | undefined,
+    name: string | undefined,
+    args: string | undefined,
+  ): SiriusStreamEvent => {
+    const slot = index ?? nextIndex;
+    nextIndex = Math.max(nextIndex, slot + 1);
+    return {
+      type: 'tool_call_delta',
+      index: slot,
+      ...(id !== undefined ? { id } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(args !== undefined ? { argumentsDelta: args } : {}),
     };
+  };
+  return (ev) => {
+    if (ev.type === 'tool_call') {
+      if ((ev.choiceIndex ?? 0) !== 0) return [];
+      const { id, function: fn } = ev.toolCall;
+      return [toolCallDelta(undefined, id, fn.name, fn.arguments)];
+    }
+    const delta = ev.chunk.choices[0]?.delta;
+    const out: SiriusStreamEvent[] = [];
+    if (typeof delta?.content === 'string' && delta.content.length > 0) {
+      out.push({ type: 'content_delta', delta: delta.content });
+    }
+    for (const tc of delta?.tool_calls ?? []) {
+      const index = 'index' in tc ? tc.index : undefined;
+      out.push(toolCallDelta(index, tc.id, tc.function?.name, tc.function?.arguments));
+    }
     return out;
-  }
-  if (ev.type === 'done') {
-    return { type: 'done', finishReason: ev.finish_reason ?? 'stop' };
-  }
-  // tool_call — not yet surfaced in sirius's legacy stream enum.
-  return null;
+  };
 }
