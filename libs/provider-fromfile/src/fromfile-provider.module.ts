@@ -7,6 +7,8 @@ import type {
   ProviderHealth,
   UnifiedAiRequest,
   UnifiedContentPart,
+  UnifiedResponseFormat,
+  UnifiedTool,
 } from '@sirius/core';
 import { loadProvidersFile, resolveApiKeyRef, resolveFilePath } from './loader.js';
 
@@ -252,7 +254,41 @@ function toNovaRequest(req: UnifiedAiRequest, stream: boolean): nova.UnifiedAiRe
     ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
     ...(req.topP !== undefined ? { top_p: req.topP } : {}),
     ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+    ...(req.stop !== undefined ? { stop: req.stop } : {}),
+    ...(req.user !== undefined ? { user: req.user } : {}),
+    ...(req.tools?.length ? { tools: req.tools.map(toNovaTool) } : {}),
+    ...(req.toolChoice !== undefined ? { tool_choice: req.toolChoice } : {}),
+    ...(req.responseFormat
+      ? { response_format: toNovaResponseFormat(req.responseFormat) }
+      : {}),
   };
+}
+
+function toNovaTool(tool: UnifiedTool): nova.Tool {
+  const fn = tool.function;
+  return {
+    type: 'function',
+    function: {
+      name: fn.name,
+      ...(fn.description !== undefined ? { description: fn.description } : {}),
+      ...(fn.parameters !== undefined ? { parameters: fn.parameters } : {}),
+      ...(fn.strict !== undefined ? { strict: fn.strict } : {}),
+    },
+  };
+}
+
+function toNovaResponseFormat(format: UnifiedResponseFormat): nova.ResponseFormat {
+  if (format.type === 'json_schema' && format.jsonSchema) {
+    const { name, schema, strict } = format.jsonSchema;
+    return {
+      type: 'json_schema',
+      json_schema: { name, schema, ...(strict !== undefined ? { strict } : {}) },
+    };
+  }
+  // A json_schema format without a schema goes on as its bare type, as the
+  // OpenAI adapter sends it, so the upstream rejects it rather than the
+  // reply quietly falling back to free text.
+  return { type: format.type } as nova.ResponseFormat;
 }
 
 function toNovaContent(parts: UnifiedContentPart[]): nova.ContentBlock[] {
