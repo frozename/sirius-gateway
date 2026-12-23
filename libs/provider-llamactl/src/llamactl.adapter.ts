@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { nova } from '@sirius/core';
+import { nova, orderEmbeddings } from '@sirius/core';
 import type {
   UnifiedAiRequest as SiriusReq,
   UnifiedAiResponse as SiriusRes,
@@ -158,14 +158,11 @@ export class LlamactlAdapter implements AiProvider {
       );
       const observation = this.observations.get(attemptId);
       const started = Date.now();
-      const embeddings: number[][] = res.data.map((row) =>
-        Array.isArray(row.embedding) ? (row.embedding as number[]) : [],
-      );
       return {
         id: `emb-${started}`,
         model: res.model,
         provider: this.name,
-        embeddings,
+        embeddings: orderEmbeddings(res.data),
         usage: {
           inputTokens: res.usage?.prompt_tokens ?? 0,
           outputTokens: 0,

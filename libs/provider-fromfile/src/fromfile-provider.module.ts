@@ -1,6 +1,6 @@
 import { Injectable, Module, type DynamicModule } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ProviderRegistry, nova } from '@sirius/core';
+import { ProviderRegistry, nova, orderEmbeddings } from '@sirius/core';
 import type {
   AiProvider,
   ModelInfo,
@@ -447,9 +447,7 @@ export function toSiriusAdapter(name: string, core: nova.AiProvider): AiProvider
         id: `emb-${Date.now()}`,
         model: res.model,
         provider: name,
-        embeddings: res.data.map((row) =>
-          Array.isArray(row.embedding) ? (row.embedding as number[]) : [],
-        ),
+        embeddings: orderEmbeddings(res.data),
         usage: {
           inputTokens: res.usage?.prompt_tokens ?? 0,
           outputTokens: 0,

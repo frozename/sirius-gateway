@@ -15,10 +15,11 @@ import {
 /**
  * Pins openai.mapper rules that mapper.test.ts and the embedding-order test
  * leave open: which optional request fields reach the wire and under which
- * key, zero sampling values kept, message name and tool fields, tool
- * definitions, tool_choice, stream_options and response_format, the
- * finish-reason table, joining of array content in a response, the order of
- * text and tool calls, empty choices, and zero usage when a response has none.
+ * key, zero sampling values kept, message name and tool fields, the image
+ * detail, tool definitions, tool_choice, stream_options and
+ * response_format, the finish-reason table, joining of array content in a
+ * response, the order of text and tool calls, empty choices, and zero usage
+ * when a response has none.
  */
 
 function makeResponse(overrides: Partial<OpenAiChatResponse> = {}): OpenAiChatResponse {
@@ -117,6 +118,40 @@ describe('openai.mapper request fields, finish reasons and content shapes', () =
         }),
       );
       expect(req.messages[0]!.content).toEqual([{ type: 'text', text: '' }]);
+    });
+
+    it('nests the image detail under image_url when set', () => {
+      const req = toOpenAiRequest(
+        makeUnifiedRequest({
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', imageUrl: 'https://example.com/low.png', detail: 'low' },
+                { type: 'image_url', imageUrl: 'https://example.com/high.png', detail: 'high' },
+                { type: 'image_url', imageUrl: 'https://example.com/auto.png', detail: 'auto' },
+              ],
+            },
+          ],
+        }),
+      );
+      expect(req.messages[0]!.content).toEqual([
+        { type: 'image_url', image_url: { url: 'https://example.com/low.png', detail: 'low' } },
+        { type: 'image_url', image_url: { url: 'https://example.com/high.png', detail: 'high' } },
+        { type: 'image_url', image_url: { url: 'https://example.com/auto.png', detail: 'auto' } },
+      ]);
+    });
+
+    it('adds no detail key to an image part without a detail', () => {
+      const req = toOpenAiRequest(
+        makeUnifiedRequest({
+          messages: [
+            { role: 'user', content: [{ type: 'image_url', imageUrl: 'https://example.com/a.png' }] },
+          ],
+        }),
+      );
+      const [part] = req.messages[0]!.content as { image_url?: object }[];
+      expect(Object.keys(part!.image_url!)).toEqual(['url']);
     });
   });
 

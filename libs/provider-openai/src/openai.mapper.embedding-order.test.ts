@@ -79,4 +79,24 @@ describe('fromOpenAiEmbeddingResponse embedding order', () => {
 
     expect(() => fromOpenAiEmbeddingResponse(raw, 'openai', 10)).toThrow();
   });
+
+  it('rejects a base64 string embedding instead of splitting it into characters', () => {
+    const raw = response([{ index: 0, embedding: [0.1] }]);
+    (raw.data[0] as { embedding: unknown }).embedding = 'zczMPc3MTD4=';
+
+    expect(() => fromOpenAiEmbeddingResponse(raw, 'openai', 10)).toThrow(
+      'Embedding at index 0 is not an array of numbers',
+    );
+  });
+
+  it('rejects an embedding that is missing or not an array', () => {
+    for (const embedding of [undefined, null, 0.1, { 0: 0.1 }]) {
+      const raw = response([{ index: 0, embedding: [0.1] }]);
+      (raw.data[0] as { embedding: unknown }).embedding = embedding;
+
+      expect(() => fromOpenAiEmbeddingResponse(raw, 'openai', 10)).toThrow(
+        'Embedding at index 0 is not an array of numbers',
+      );
+    }
+  });
 });

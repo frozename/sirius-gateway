@@ -10,8 +10,9 @@ import { mockFetch } from '../../../sirius-core/src/__tests__/test-helpers.js';
  * content parts with the image detail only when set, message name,
  * tool_call_id and assistant tool_calls, the same translation on the
  * streaming path, the finish reason and zero usage on a reply without usage,
- * the embedding request fields, and the health states for a 4xx, a 5xx and
- * a failed connection.
+ * the embedding request fields, the embedding vectors in input order with
+ * a bad index or a base64 vector rejected, and the health states for a 4xx,
+ * a 5xx and a failed connection.
  *
  * The node is an in-process fake fetch installed before each adapter is
  * built (the nova provider binds fetch at construction), so every request
@@ -341,6 +342,56 @@ describe('LlamactlAdapter embeddings', () => {
       outputTokens: 0,
       totalTokens: 0,
     });
+  });
+
+  test('returns the vectors in input order when the node replies out of order', async () => {
+    embeddingReply = {
+      ...embeddingReply,
+      data: [
+        { object: 'embedding', index: 2, embedding: [0.5, 0.6] },
+        { object: 'embedding', index: 0, embedding: [0.1, 0.2] },
+        { object: 'embedding', index: 1, embedding: [0.3, 0.4] },
+      ],
+    };
+    const res = await makeAdapter().createEmbeddings(embed({ input: ['a', 'b', 'c'] }));
+    expect(res.embeddings).toEqual([
+      [0.1, 0.2],
+      [0.3, 0.4],
+      [0.5, 0.6],
+    ]);
+  });
+
+  test('rejects a reply with a duplicate or missing index', async () => {
+    embeddingReply = {
+      ...embeddingReply,
+      data: [
+        { object: 'embedding', index: 0, embedding: [0.1, 0.2] },
+        { object: 'embedding', index: 0, embedding: [0.3, 0.4] },
+      ],
+    };
+    await expect(makeAdapter().createEmbeddings(embed())).rejects.toThrow('Duplicate index: 0');
+
+    embeddingReply = {
+      ...embeddingReply,
+      data: [
+        { object: 'embedding', index: 0, embedding: [0.1, 0.2] },
+        { object: 'embedding', index: 2, embedding: [0.3, 0.4] },
+      ],
+    };
+    await expect(makeAdapter().createEmbeddings(embed())).rejects.toThrow('Missing index: 1');
+  });
+
+  test('rejects a base64 vector instead of returning it as an empty one', async () => {
+    embeddingReply = {
+      ...embeddingReply,
+      data: [
+        { object: 'embedding', index: 0, embedding: [0.1, 0.2] },
+        { object: 'embedding', index: 1, embedding: 'zczMPc3MTD4=' },
+      ],
+    };
+    await expect(makeAdapter().createEmbeddings(embed())).rejects.toThrow(
+      'Embedding at index 1 is not an array of numbers',
+    );
   });
 });
 
