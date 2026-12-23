@@ -184,7 +184,7 @@ Chat + embeddings tools (M.4 passthrough):
 - `sirius.chat` — POST `/v1/chat/completions` through sirius. Input
   is validated with `@nova/contracts`' `ChatMessageSchema`; if the
   caller passes `stream: true` it is coerced to `false` in the
-  forwarded body (MCP tools are one-shot in SDK 1.32.3). The full
+  forwarded body (MCP tools are one-shot in the pinned SDK). The full
   OpenAI-compatible response is returned in the tool envelope.
 - `sirius.embed` — POST `/v1/embeddings` through sirius using the
   `UnifiedEmbeddingRequestSchema` shape from `@nova/contracts`.
@@ -193,6 +193,18 @@ Nova-side pickup: nova-mcp's facade proxy (M.4) snapshots sirius-mcp
 at boot and re-exposes every tool under its original namespace, so
 `sirius.chat` and `sirius.embed` appear on the facade with no
 nova-side code change.
+
+SDK defaults the server relies on (details in `README.md` under
+"MCP SDK defaults"):
+
+- `StdioServerTransport` closes on one incoming line over 10 MiB
+  (since SDK 1.30). Keep that default. `src/transport-failure.ts`
+  turns the close into one stderr line naming the cause (never request
+  content) and exit status 1; `test/stdio-transport.test.ts` spawns the
+  bin to pin it.
+- HTTP client transports follow same-origin redirects only (since
+  SDK 1.32); `redirectPolicy: 'follow'` restores the old behaviour.
+  Nothing in this repo uses an MCP HTTP client today.
 
 ## Testing
 
