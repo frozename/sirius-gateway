@@ -11,7 +11,7 @@ export interface OpenAiMessage {
 export interface OpenAiContentPart {
   type: 'text' | 'image_url';
   text?: string;
-  image_url?: { url: string };
+  image_url?: { url: string; detail?: 'auto' | 'low' | 'high' };
 }
 
 export interface OpenAiToolCall {
