@@ -38,5 +38,9 @@
     "@nova/mcp-shared": "npm:@novaproto/mcp-shared@0.2.0",
     "yaml": "2.8.3",
     "zod": "^4.3.6"
+  },
+  "overrides": {
+    "@hono/node-server": "^2.1.6",
+    "hono": "^4.13.26"
   }
 }
