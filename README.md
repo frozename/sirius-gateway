@@ -171,6 +171,30 @@ tools. Wire into Claude Desktop or any MCP client with:
 }
 ```
 
+### MCP SDK defaults
+
+Two defaults of `@modelcontextprotocol/sdk` apply to the version
+`apps/sirius-mcp/package.json` pins:
+
+- **stdio read buffer limit (since SDK 1.30).** `StdioServerTransport`
+  buffers at most 10 MiB of one incoming JSON-RPC line; a longer line
+  closes the transport. A `sirius.chat` request with large inline
+  base64 image or audio blocks can reach it. sirius-mcp keeps the
+  default, writes one line naming the cause to stderr
+  (`sirius-mcp: stdio transport closed: …`, never request content) and
+  exits 1, so the client sees the session fail rather than a silent
+  exit 0. Tool calls already in flight finish and write their audit
+  entries first; work still pending five minutes after the close is
+  treated as hung and the process exits 1 anyway.
+- **Same-origin redirects for HTTP client transports (since SDK 1.32).**
+  `StreamableHTTPClientTransport` and `SSEClientTransport` follow a
+  redirect only when it keeps the method and stays on the request's
+  origin, or goes from http to https on the same host with default
+  ports; any other redirect fails the request. `redirectPolicy: 'follow'`
+  restores the earlier behaviour. sirius-mcp only serves stdio and this
+  repo has no MCP HTTP client, so this matters only to code that adds
+  one.
+
 ## Dev commands
 
 ```bash

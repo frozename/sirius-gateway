@@ -184,7 +184,7 @@ Chat + embeddings tools (M.4 passthrough):
 - `sirius.chat` — POST `/v1/chat/completions` through sirius. Input
   is validated with `@nova/contracts`' `ChatMessageSchema`; if the
   caller passes `stream: true` it is coerced to `false` in the
-  forwarded body (MCP tools are one-shot in SDK 1.32.3). The full
+  forwarded body (MCP tools are one-shot in the pinned SDK). The full
   OpenAI-compatible response is returned in the tool envelope.
 - `sirius.embed` — POST `/v1/embeddings` through sirius using the
   `UnifiedEmbeddingRequestSchema` shape from `@nova/contracts`.
@@ -193,6 +193,43 @@ Nova-side pickup: nova-mcp's facade proxy (M.4) snapshots sirius-mcp
 at boot and re-exposes every tool under its original namespace, so
 `sirius.chat` and `sirius.embed` appear on the facade with no
 nova-side code change.
+
+SDK defaults the server relies on (details in `README.md` under
+"MCP SDK defaults"):
+
+- `StdioServerTransport` closes on one incoming line over 10 MiB
+  (since SDK 1.30). Keep that default. `src/transport-failure.ts`
+  turns the close into one stderr line naming the cause (never request
+  content) and exit status 1. It sets `process.exitCode` rather than
+  calling `process.exit`: the close only aborts the requests' signals,
+  which the handlers ignore, so an in-flight call still finishes and
+  writes its audit entry; a five-minute unref'd timer bounds a hung
+  one. `test/stdio-transport.test.ts` spawns the bin to pin both.
+- HTTP client transports follow same-origin redirects only (since
+  SDK 1.32); `redirectPolicy: 'follow'` restores the old behaviour.
+  Nothing in this repo uses an MCP HTTP client today.
+
+## Dependency overrides
+
+The root `package.json` `overrides` move two transitive dependencies
+of `@modelcontextprotocol/sdk` to patched releases, to clear published
+advisories:
+
+- `hono` `^4.13.26` — 4.12.14 carried 32 advisories; 4.13.26 is the
+  first release that fixes all of them.
+- `@hono/node-server` `^2.1.6` — 1.19.14 carried 3, including
+  GHSA-frvp-7c67-39w9; GHSA-rmxm-3fg6-px4f has no patched 1.19.x
+  release, so this moves to the 2.x line the SDK also accepts
+  (`^1.19.9 || ^2.0.5`).
+
+An override replaces the version for every dependent, whatever range
+that dependent declares, so a stale one can quietly hold a newer SDK on
+a version it no longer supports. Whenever `apps/sirius-mcp` bumps
+`@modelcontextprotocol/sdk`, compare its declared `hono` and
+`@hono/node-server` ranges with these overrides: change or remove an
+override the new range no longer admits, remove one the lockfile no
+longer needs to reach a patched release, then refresh `bun.lock` and
+compare `bun audit` before and after.
 
 ## Testing
 
