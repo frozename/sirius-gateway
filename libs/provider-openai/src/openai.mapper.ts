@@ -1,3 +1,4 @@
+import { orderEmbeddings } from '@sirius/core';
 import type {
   UnifiedAiRequest,
   UnifiedAiResponse,
@@ -17,13 +18,18 @@ import type {
   OpenAiEmbeddingResponse,
   OpenAiMessage,
 } from './openai.types.js';
-import { orderEmbeddings } from './embedding-order.js';
 
 // ── Unified -> OpenAI ───────────────────────────────────────────────
 
 function mapContentPart(part: UnifiedContentPart): OpenAiContentPart {
   if (part.type === 'image_url') {
-    return { type: 'image_url', image_url: { url: part.imageUrl ?? '' } };
+    return {
+      type: 'image_url',
+      image_url: {
+        url: part.imageUrl ?? '',
+        ...(part.detail ? { detail: part.detail } : {}),
+      },
+    };
   }
   return { type: 'text', text: part.text ?? '' };
 }
