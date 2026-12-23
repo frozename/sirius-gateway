@@ -184,7 +184,7 @@ Chat + embeddings tools (M.4 passthrough):
 - `sirius.chat` — POST `/v1/chat/completions` through sirius. Input
   is validated with `@nova/contracts`' `ChatMessageSchema`; if the
   caller passes `stream: true` it is coerced to `false` in the
-  forwarded body (MCP tools are one-shot in SDK 1.29.0). The full
+  forwarded body (MCP tools are one-shot in SDK 1.32.3). The full
   OpenAI-compatible response is returned in the tool envelope.
 - `sirius.embed` — POST `/v1/embeddings` through sirius using the
   `UnifiedEmbeddingRequestSchema` shape from `@nova/contracts`.
