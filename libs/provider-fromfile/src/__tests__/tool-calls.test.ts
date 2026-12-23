@@ -4,10 +4,13 @@ import { toSiriusAdapter } from '../fromfile-provider.module.js';
 
 /**
  * Pins how the from-file shim carries tool use, output formats, stop and
- * user to the nova core: tools, tool_choice, response_format, stop and
- * user on both paths, and no stream_options (the nova request has no
- * field for it). A fake core records every request and replays a
- * scripted reply; no network is involved.
+ * user to the nova core and back: tools, tool_choice, response_format,
+ * stop and user on both paths, no stream_options (the nova request has no
+ * field for it), tool calls in a reply as tool_call content after any
+ * text, and streamed tool calls as tool_call_delta events, whether they
+ * arrive as indexed chunk deltas, as complete calls without an index, or
+ * as nova `tool_call` events. A fake core records every request and
+ * replays a scripted reply; no network is involved.
  */
 
 function novaReply(
@@ -102,6 +105,18 @@ const lookupTool = {
   },
 };
 
+const lookupCall = {
+  id: 'call_a',
+  type: 'function' as const,
+  function: { name: 'lookup', arguments: '{"q":"x"}' },
+};
+
+const fetchCall = {
+  id: 'call_b',
+  type: 'function' as const,
+  function: { name: 'fetch', arguments: '{}' },
+};
+
 describe('toSiriusAdapter tool, format, stop and user request fields', () => {
   test('forwards tools, tool_choice, response_format, stop and user', async () => {
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
@@ -188,5 +203,133 @@ describe('toSiriusAdapter tool, format, stop and user request fields', () => {
         response_format: { type: 'json_object' },
       },
     ]);
+  });
+});
+
+describe('toSiriusAdapter tool calls in a reply', () => {
+  test('maps tool_calls with null content to tool_call content and finish reason tool_calls', async () => {
+    const { core } = makeCore(novaReply({ content: null, tool_calls: [lookupCall] }, 'tool_calls'));
+    const res = await toSiriusAdapter('fake', core).createResponse(chat());
+    expect(res.content).toEqual([{ type: 'tool_call', toolCall: lookupCall }]);
+    expect(res.finishReason).toBe('tool_calls');
+  });
+
+  test('puts the text before the tool calls, in reply order', async () => {
+    const { core } = makeCore(
+      novaReply({ content: 'Checking.', tool_calls: [lookupCall, fetchCall] }, 'tool_calls'),
+    );
+    const res = await toSiriusAdapter('fake', core).createResponse(chat());
+    expect(res.content).toEqual([
+      { type: 'text', text: 'Checking.' },
+      { type: 'tool_call', toolCall: lookupCall },
+      { type: 'tool_call', toolCall: fetchCall },
+    ]);
+  });
+
+  test('joins the text parts of array content', async () => {
+    const { core } = makeCore(
+      novaReply({
+        content: [
+          { type: 'text', text: 'two ' },
+          { type: 'text', text: 'parts' },
+        ],
+      }),
+    );
+    const res = await toSiriusAdapter('fake', core).createResponse(chat());
+    expect(res.content).toEqual([{ type: 'text', text: 'two parts' }]);
+  });
+
+  test('adds no text item for empty content', async () => {
+    const { core } = makeCore(novaReply({ content: '' }));
+    expect((await toSiriusAdapter('fake', core).createResponse(chat())).content).toEqual([]);
+  });
+
+  test('carries the length and content_filter finish reasons through', async () => {
+    for (const finish of ['length', 'content_filter'] as const) {
+      const { core } = makeCore(novaReply({}, finish));
+      expect((await toSiriusAdapter('fake', core).createResponse(chat())).finishReason).toBe(
+        finish,
+      );
+    }
+  });
+});
+
+describe('toSiriusAdapter streamed tool calls', () => {
+  test('maps indexed tool call deltas to tool_call_delta events, then done tool_calls', async () => {
+    const { core } = makeCore(undefined, [
+      chunk({
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { index: 0, id: 'call_a', type: 'function', function: { name: 'lookup', arguments: '' } },
+        ],
+      }),
+      chunk({ tool_calls: [{ index: 0, function: { arguments: '{"q":' } }] }),
+      chunk({ tool_calls: [{ index: 0, function: { arguments: '"x"}' } }] }),
+      chunk({
+        tool_calls: [
+          { index: 1, id: 'call_b', type: 'function', function: { name: 'fetch', arguments: '{}' } },
+        ],
+      }),
+      done('tool_calls'),
+    ]);
+    expect(await collect(core)).toEqual([
+      { type: 'tool_call_delta', index: 0, id: 'call_a', name: 'lookup', argumentsDelta: '' },
+      { type: 'tool_call_delta', index: 0, argumentsDelta: '{"q":' },
+      { type: 'tool_call_delta', index: 0, argumentsDelta: '"x"}' },
+      { type: 'tool_call_delta', index: 1, id: 'call_b', name: 'fetch', argumentsDelta: '{}' },
+      { type: 'done', finishReason: 'tool_calls' },
+    ]);
+  });
+
+  test('emits the content delta before the tool call deltas of the same chunk', async () => {
+    const { core } = makeCore(undefined, [
+      chunk({
+        content: 'Checking.',
+        tool_calls: [
+          { index: 0, id: 'call_a', type: 'function', function: { name: 'lookup', arguments: '{}' } },
+        ],
+      }),
+      done('tool_calls'),
+    ]);
+    expect(await collect(core)).toEqual([
+      { type: 'content_delta', delta: 'Checking.' },
+      { type: 'tool_call_delta', index: 0, id: 'call_a', name: 'lookup', argumentsDelta: '{}' },
+      { type: 'done', finishReason: 'tool_calls' },
+    ]);
+  });
+
+  test('gives complete calls without an index distinct slots across chunks', async () => {
+    const { core } = makeCore(undefined, [
+      chunk({ tool_calls: [lookupCall] }),
+      chunk({ tool_calls: [fetchCall] }),
+      done('tool_calls'),
+    ]);
+    expect(await collect(core)).toEqual([
+      { type: 'tool_call_delta', index: 0, id: 'call_a', name: 'lookup', argumentsDelta: '{"q":"x"}' },
+      { type: 'tool_call_delta', index: 1, id: 'call_b', name: 'fetch', argumentsDelta: '{}' },
+      { type: 'done', finishReason: 'tool_calls' },
+    ]);
+  });
+
+  test('maps nova tool_call events to whole tool_call_delta events with advancing indexes', async () => {
+    const { core } = makeCore(undefined, [
+      { type: 'tool_call', toolCall: lookupCall, choiceIndex: 0 },
+      { type: 'tool_call', toolCall: fetchCall, choiceIndex: 0 },
+      done('tool_calls'),
+    ]);
+    expect(await collect(core)).toEqual([
+      { type: 'tool_call_delta', index: 0, id: 'call_a', name: 'lookup', argumentsDelta: '{"q":"x"}' },
+      { type: 'tool_call_delta', index: 1, id: 'call_b', name: 'fetch', argumentsDelta: '{}' },
+      { type: 'done', finishReason: 'tool_calls' },
+    ]);
+  });
+
+  test('drops a nova tool_call event for a choice other than the first', async () => {
+    const { core } = makeCore(undefined, [
+      { type: 'tool_call', toolCall: fetchCall, choiceIndex: 1 },
+      done(),
+    ]);
+    expect(await collect(core)).toEqual([{ type: 'done', finishReason: 'stop' }]);
   });
 });

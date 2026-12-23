@@ -6,8 +6,10 @@ import type {
   ModelInfo,
   ProviderHealth,
   UnifiedAiRequest,
+  UnifiedContent,
   UnifiedContentPart,
   UnifiedResponseFormat,
+  UnifiedStreamEvent,
   UnifiedTool,
 } from '@sirius/core';
 import { loadProvidersFile, resolveApiKeyRef, resolveFilePath } from './loader.js';
@@ -307,6 +309,78 @@ function toNovaContent(parts: UnifiedContentPart[]): nova.ContentBlock[] {
 }
 
 /**
+ * The reply text, when there is any, then one tool_call item per call in
+ * reply order: the content the OpenAI adapter builds from the same wire
+ * message.
+ */
+function toSiriusContent(message: nova.ChatMessage | undefined): UnifiedContent[] {
+  const content: UnifiedContent[] = [];
+  const text =
+    typeof message?.content === 'string'
+      ? message.content
+      : (message?.content ?? []).map((b) => (b.type === 'text' ? b.text : '')).join('');
+  if (text) content.push({ type: 'text', text });
+  for (const tc of message?.tool_calls ?? []) {
+    content.push({
+      type: 'tool_call',
+      toolCall: {
+        id: tc.id,
+        type: 'function',
+        function: { name: tc.function.name, arguments: tc.function.arguments },
+      },
+    });
+  }
+  return content;
+}
+
+/**
+ * Translator for one stream's content and tool-call events. sirius groups
+ * streamed tool calls by index, so the index must name one call for the
+ * whole stream: an indexed delta keeps its index, and a complete call
+ * without one (a whole call inside a chunk, or a nova `tool_call` event)
+ * takes the next index no earlier call has used. Only the first choice is
+ * read, as for content.
+ */
+function toSiriusStreamTranslator(): (
+  ev: Extract<nova.UnifiedStreamEvent, { type: 'chunk' | 'tool_call' }>,
+) => UnifiedStreamEvent[] {
+  let nextIndex = 0;
+  const toolCallDelta = (
+    index: number | null | undefined,
+    id: string | undefined,
+    name: string | undefined,
+    args: string | undefined,
+  ): UnifiedStreamEvent => {
+    const slot = index ?? nextIndex;
+    nextIndex = Math.max(nextIndex, slot + 1);
+    return {
+      type: 'tool_call_delta',
+      index: slot,
+      ...(id !== undefined ? { id } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(args !== undefined ? { argumentsDelta: args } : {}),
+    };
+  };
+  return (ev) => {
+    if (ev.type === 'tool_call') {
+      if ((ev.choiceIndex ?? 0) !== 0) return [];
+      const { id, function: fn } = ev.toolCall;
+      return [toolCallDelta(undefined, id, fn.name, fn.arguments)];
+    }
+    const delta = ev.chunk.choices[0]?.delta;
+    const out: UnifiedStreamEvent[] = [];
+    if (typeof delta?.content === 'string' && delta.content.length > 0) {
+      out.push({ type: 'content_delta', delta: delta.content });
+    }
+    for (const tc of delta?.tool_calls ?? []) {
+      const index = 'index' in tc ? tc.index : undefined;
+      out.push(toolCallDelta(index, tc.id, tc.function?.name, tc.function?.arguments));
+    }
+    return out;
+  };
+}
+
+/**
  * Minimal sirius-legacy AiProvider shim around a nova provider.
  * Keeps the `GatewayService` happy during the nova migration by
  * translating response / stream / model / health shapes at the
@@ -323,14 +397,12 @@ export function toSiriusAdapter(name: string, core: nova.AiProvider): AiProvider
       const novaReq = toNovaRequest(req, req.stream);
       const res = await core.createResponse(novaReq, context);
       const choice = res.choices[0];
-      const content =
-        typeof choice?.message.content === 'string' ? choice.message.content : '';
       return {
         id: res.id,
         model: res.model,
         provider: name,
-        content: [{ type: 'text', text: content }],
-        finishReason: (choice?.finish_reason ?? 'stop') as 'stop',
+        content: toSiriusContent(choice?.message),
+        finishReason: choice?.finish_reason ?? 'stop',
         usage: {
           inputTokens: res.usage?.prompt_tokens ?? 0,
           outputTokens: res.usage?.completion_tokens ?? 0,
@@ -346,13 +418,9 @@ export function toSiriusAdapter(name: string, core: nova.AiProvider): AiProvider
         yield { type: 'done', finishReason: 'stop' };
         return;
       }
+      const translate = toSiriusStreamTranslator();
       for await (const ev of stream) {
-        if (ev.type === 'chunk') {
-          const delta = ev.chunk.choices[0]?.delta.content;
-          if (typeof delta === 'string' && delta.length > 0) {
-            yield { type: 'content_delta', delta };
-          }
-        } else if (ev.type === 'error') {
+        if (ev.type === 'error') {
           yield {
             type: 'error',
             error: ev.error.message,
@@ -360,6 +428,8 @@ export function toSiriusAdapter(name: string, core: nova.AiProvider): AiProvider
           };
         } else if (ev.type === 'done') {
           yield { type: 'done', finishReason: ev.finish_reason ?? 'stop' };
+        } else {
+          for (const translated of translate(ev)) yield translated;
         }
       }
     },
