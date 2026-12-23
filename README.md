@@ -173,7 +173,7 @@ tools. Wire into Claude Desktop or any MCP client with:
 
 ### MCP SDK defaults
 
-Two defaults of `@modelcontextprotocol/sdk` apply to the version
+These defaults of `@modelcontextprotocol/sdk` apply to the version
 `apps/sirius-mcp/package.json` pins:
 
 - **stdio read buffer limit (since SDK 1.30).** `StdioServerTransport`
@@ -194,6 +194,23 @@ Two defaults of `@modelcontextprotocol/sdk` apply to the version
   restores the earlier behaviour. sirius-mcp only serves stdio and this
   repo has no MCP HTTP client, so this matters only to code that adds
   one.
+- **Tool calls without `arguments` (since SDK 1.32).** A `tools/call`
+  request that omits `arguments` is validated as `{}`.
+  `sirius.providers.list`, `sirius.models.list` and `sirius.health.all`
+  run; `sirius.providers.deregister`, `sirius.chat` and `sirius.embed`
+  are rejected because they have required fields. Earlier SDKs
+  rejected the call for all six tools.
+- **Field-level input validation errors (since SDK 1.30).** A rejected
+  tool call returns `isError: true` with
+  `Input validation error: Invalid arguments for tool <name>:` followed
+  by one `<message> at <path>` line per failing field, instead of the
+  raw issue JSON. The handler does not run, so nothing is forwarded to
+  sirius-api and no audit entry is written.
+- **No tool input element limit.** SDK 1.32 added a
+  `maxToolInputElements` option on `McpServer` that caps the array
+  elements and object members in a tool call's arguments. It is off
+  unless set, and sirius-mcp does not set it, so the 10 MiB stdio read
+  buffer above is what bounds the size of a request.
 
 ## Dev commands
 
