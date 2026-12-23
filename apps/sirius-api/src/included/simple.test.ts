@@ -11,6 +11,7 @@ import {
   parseSimpleAmount,
   SIMPLE_APPLICATION_ID,
   SimpleStore,
+  simpleMaxActive,
 } from './simple';
 
 const inventory = `apiVersion: llamactl/v1
@@ -719,5 +720,70 @@ test('simple client policy knobs reload without changing the manifest hash', () 
   } finally {
     restoreEnv(old);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SIRIUS_SIMPLE_MAX_ACTIVE admits that many open reservations and holds each against the cap', () => {
+  const prior = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  const dir = mkdtempSync(tmpdir() + '/sirius-simple-active-');
+  try {
+    process.env.SIRIUS_SIMPLE_MAX_ACTIVE = '3';
+    expect(simpleMaxActive()).toBe(3);
+    const db = new SimpleStore(dir + '/simple.db');
+    try {
+      db.setCap('simple-a', '1000000000');
+      const first = db.admit('simple-a', 300000000n);
+      const second = db.admit('simple-a', 300000000n);
+      const third = db.admit('simple-a', 300000000n);
+      expect([first, second, third].map((item) => item.accepted)).toEqual([true, true, true]);
+      expect(db.admit('simple-a', 1n)).toEqual({ accepted: false, reason: 'busy' });
+      if (!first.accepted) throw Error('admission refused');
+      db.releaseReservation(first.reservation.id, { reason: 'test-complete' });
+      // Two reservations still hold 600000000 of the 1000000000 cap: 500000000 cannot fit.
+      expect(db.admit('simple-a', 500000000n)).toEqual({ accepted: false, reason: 'cap' });
+      expect(db.admit('simple-a', 400000000n)).toMatchObject({ accepted: true });
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (prior === undefined) delete process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+    else process.env.SIRIUS_SIMPLE_MAX_ACTIVE = prior;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SIRIUS_SIMPLE_MAX_ACTIVE ignores values outside 1..32', () => {
+  const prior = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  try {
+    for (const bad of ['0', '-1', '2.5', 'abc', '33', '']) {
+      process.env.SIRIUS_SIMPLE_MAX_ACTIVE = bad;
+      expect(simpleMaxActive()).toBe(1);
+    }
+    delete process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+    expect(simpleMaxActive()).toBe(1);
+  } finally {
+    if (prior === undefined) delete process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+    else process.env.SIRIUS_SIMPLE_MAX_ACTIVE = prior;
+  }
+});
+
+test('SIRIUS_SIMPLE_MAX_ACTIVE accepts only plain decimal digits', () => {
+  const prior = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  try {
+    for (const loose of [' 3 ', '3 ', '\t3', '3\n', '+3', '0x3', '0b11', '1e1', '3.0']) {
+      process.env.SIRIUS_SIMPLE_MAX_ACTIVE = loose;
+      expect(simpleMaxActive()).toBe(1);
+    }
+    for (const [raw, value] of [
+      ['1', 1],
+      ['3', 3],
+      ['32', 32],
+    ] as const) {
+      process.env.SIRIUS_SIMPLE_MAX_ACTIVE = raw;
+      expect(simpleMaxActive()).toBe(value);
+    }
+  } finally {
+    if (prior === undefined) delete process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+    else process.env.SIRIUS_SIMPLE_MAX_ACTIVE = prior;
   }
 });

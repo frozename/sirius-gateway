@@ -12,6 +12,23 @@ const reservationState = z.enum(['open', 'settled', 'released']);
 
 export const SIMPLE_APPLICATION_ID = 0x53494d50;
 
+/**
+ * Concurrent open reservations one simple pool admits; each holds its estimate against the cap.
+ *
+ * Simple pools deliberately ignore the provider's inventory `maxActive`. A
+ * non-default `maxActive` enters the manifest-hash pre-image that every
+ * ledger-backed grant and permit is bound to, so tuning a simple seat there
+ * would invalidate grants for unrelated pools. A simple pool never consults
+ * that manifest, so its concurrency comes from this process-wide knob, which
+ * leaves the hash untouched.
+ */
+export function simpleMaxActive(): number {
+  const raw = process.env.SIRIUS_SIMPLE_MAX_ACTIVE;
+  if (raw === undefined || !/^\d+$/.test(raw)) return 1;
+  const value = Number(raw);
+  return value >= 1 && value <= 32 ? value : 1;
+}
+
 function canonicalTarget(file: string) {
   let current = resolve(file);
   for (let depth = 0; depth < 40; depth++) {
@@ -379,7 +396,7 @@ export class SimpleStore {
         if (row.paused) return refuse('paused', 'pause-refused', {});
         const open = this.openReservationRows(id);
         const held = open.reduce((total, item) => total + BigInt(item.estimateNanos), 0n);
-        if (open.length)
+        if (open.length >= simpleMaxActive())
           return refuse('busy', 'busy-refused', {
             heldNanos: String(held),
             openReservations: open.length,
