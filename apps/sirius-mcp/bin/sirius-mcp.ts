@@ -14,7 +14,13 @@ async function main(): Promise<void> {
   const server = buildSiriusMcpServer();
   exitOnTransportFailure(server.server, {
     stderr: process.stderr,
+    setExitCode: (code) => {
+      process.exitCode = code;
+    },
     exit: (code) => process.exit(code),
+    unrefTimer: (callback, ms) => {
+      setTimeout(callback, ms).unref();
+    },
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);
