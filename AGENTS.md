@@ -208,6 +208,13 @@ SDK defaults the server relies on (details in `README.md` under
 - HTTP client transports follow same-origin redirects only (since
   SDK 1.32); `redirectPolicy: 'follow'` restores the old behaviour.
   Nothing in this repo uses an MCP HTTP client today.
+- A `tools/call` without `arguments` is validated as `{}` (since SDK
+  1.32), so the three tools without required fields run; a rejected
+  call lists each failing field as `<message> at <path>` (since SDK
+  1.30) and never reaches the handler, sirius-api or the audit log.
+  `test/tool-input.test.ts` pins both.
+- `maxToolInputElements` (since SDK 1.32) stays unset, matching the
+  SDK default.
 
 ## Dependency overrides
 
