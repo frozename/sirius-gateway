@@ -199,8 +199,8 @@ docker build \
   .
 ```
 
-The image pins `oven/bun:1.3.13` for the builder and
-`oven/bun:1.3.13-slim` for the runtime, runs as the non-root `bun`
+The image pins `oven/bun:1.4.3` for the builder and
+`oven/bun:1.4.3-slim` for the runtime, runs as the non-root `bun`
 user, listens on `${SIRIUS_PORT:-3000}` bound to `0.0.0.0`, and ships
 a `HEALTHCHECK` that hits `GET /health`.
 
