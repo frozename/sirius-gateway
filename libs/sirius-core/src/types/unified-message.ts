@@ -8,6 +8,7 @@ export interface UnifiedContentPart {
 }
 
 export interface UnifiedMessage {
+  reasoningContent?: string;
   role: UnifiedRole;
   content: string | UnifiedContentPart[];
   name?: string;
