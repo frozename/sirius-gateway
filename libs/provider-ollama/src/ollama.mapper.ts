@@ -41,24 +41,30 @@ const UNSUPPORTED_IMAGE_URL_MESSAGE =
   'The Ollama provider takes images inline only, as a data URL ' +
   '(data:<mime>;base64,<payload>) or a raw base64 payload; it does not fetch image URLs.';
 
-/** Percent-decodes a non-base64 data URL body to its bytes (RFC 2397). */
-function percentDecodeToBytes(body: string): Uint8Array {
-  const encoder = new TextEncoder();
-  const bytes: number[] = [];
+/**
+ * Percent-decodes a non-base64 data URL body to its bytes (RFC 2397).
+ * Chunks are joined with Buffer.concat: spreading a long literal run into
+ * push() overflows the call stack on bodies well under the request limit.
+ */
+function percentDecodeToBytes(body: string): Buffer {
+  const chunks: Uint8Array[] = [];
   let literalStart = 0;
   const flushLiteral = (end: number) => {
-    if (end > literalStart) bytes.push(...encoder.encode(body.slice(literalStart, end)));
+    if (end > literalStart) chunks.push(Buffer.from(body.slice(literalStart, end), 'utf8'));
   };
   for (let i = 0; i < body.length; i++) {
     if (body[i] !== '%' || !/^[0-9a-f]{2}$/i.test(body.slice(i + 1, i + 3))) continue;
     flushLiteral(i);
-    bytes.push(Number.parseInt(body.slice(i + 1, i + 3), 16));
+    chunks.push(Uint8Array.of(Number.parseInt(body.slice(i + 1, i + 3), 16)));
     i += 2;
     literalStart = i + 1;
   }
   flushLiteral(body.length);
-  return Uint8Array.from(bytes);
+  return Buffer.concat(chunks);
 }
+
+/** Characters a raw base64 payload may hold (standard and URL-safe alphabets, CR/LF). */
+const RAW_BASE64 = /^[A-Za-z0-9+/=_\r\n-]*$/;
 
 /**
  * /api/chat takes raw base64 in `images` and never fetches a URL. Base64
@@ -66,9 +72,12 @@ function percentDecodeToBytes(body: string): Uint8Array {
  * any other URL is refused here, before an upstream call (#87). Remote
  * images are refused rather than fetched: a gateway-side fetch of a
  * caller-chosen URL would need SSRF guards this repo does not have.
- * Values with no scheme are taken as raw base64 and pass through.
+ * Surrounding whitespace is ignored. A value with no scheme passes through
+ * as raw base64 only if every character could be base64, so a
+ * protocol-relative URL (//host/path) is refused too.
  */
-function toOllamaImage(imageUrl: string): string {
+function toOllamaImage(rawImageUrl: string): string {
+  const imageUrl = rawImageUrl.trim();
   const base64 = /^data:[^,]*;base64,/i.exec(imageUrl);
   if (base64) return imageUrl.slice(base64[0].length);
 
@@ -77,10 +86,10 @@ function toOllamaImage(imageUrl: string): string {
     if (comma === -1) {
       throw new UnsupportedRequestError(UNSUPPORTED_IMAGE_URL_MESSAGE, 'unsupported_image_url');
     }
-    return Buffer.from(percentDecodeToBytes(imageUrl.slice(comma + 1))).toString('base64');
+    return percentDecodeToBytes(imageUrl.slice(comma + 1)).toString('base64');
   }
 
-  if (/^[a-z][a-z0-9+.-]*:/i.test(imageUrl)) {
+  if (!RAW_BASE64.test(imageUrl)) {
     throw new UnsupportedRequestError(UNSUPPORTED_IMAGE_URL_MESSAGE, 'unsupported_image_url');
   }
 
