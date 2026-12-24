@@ -165,14 +165,18 @@ export function rehearse(
       if (admin(['init']) !== true) throw Error('cannot create the rehearsal ledger');
       log('ledger           new ledger created by the rehearsal');
     } else {
+      let supplied: unknown;
+      if (options.receipt !== undefined)
+        try {
+          supplied = JSON.parse(readFileSync(resolve(options.receipt), 'utf8'));
+        } catch {
+          throw new Refusal('--receipt is not a readable receipt file; nothing was written');
+        }
       const archive = join(dir, 'archive');
       copyFileSync(resolve(options.ledger), archive);
       chmodSync(archive, 0o600);
       const digestOf = sha(readFileSync(archive));
-      const receipt =
-        options.receipt === undefined
-          ? { sha256: digestOf }
-          : JSON.parse(readFileSync(resolve(options.receipt), 'utf8'));
+      const receipt = options.receipt === undefined ? { sha256: digestOf } : supplied;
       try {
         restore(archive, files.ledger, receipt);
       } catch {
