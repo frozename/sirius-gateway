@@ -168,3 +168,23 @@ test('a world-readable ledger directory is refused before the ledger is created'
   expect(cli(['init'])).toEqual({ code: 1, out: '', err: INCLUDED });
   expect(() => statSync(join(dir, 'ledger'))).toThrow();
 });
+
+test('a refused reinstate prints its result, names the refusal on stderr and exits 1', () => {
+  // Killing mutations: dropping 'reinstate' from the stdin commands (the
+  // refusal becomes the stdin-shape one), or dropping the refused branch
+  // (exit 0, nothing on stderr).
+  expect(cli(['init']).code).toBe(0);
+  const input = JSON.stringify({ reason: 'synthetic', proof: digest('synthetic reinstate') });
+  expect(cli(['reinstate', 'review-a'], input)).toEqual({
+    code: 1,
+    out: '{"reinstated":false,"refused":"unknown pool"}\n',
+    err: 'Reinstate refused: unknown pool\n',
+  });
+  const shape = 'stdin must be {"reason": non-empty string, "proof": sha256 hex}';
+  expect(cli(['reinstate', 'review-a'], '{"reason":" "}')).toEqual({
+    code: 1,
+    out: JSON.stringify({ reinstated: false, refused: shape }) + '\n',
+    err: `Reinstate refused: ${shape}\n`,
+  });
+  expect(cli(['reinstate', '../review-a'], input)).toEqual({ code: 1, out: '', err: INCLUDED });
+});
