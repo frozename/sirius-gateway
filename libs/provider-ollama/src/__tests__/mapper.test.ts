@@ -78,6 +78,30 @@ describe('OllamaMapper', () => {
       expect(msg.images).toEqual(['base64-data']);
     });
 
+    it('sends the base64 payload of a data URL image, as /api/chat takes raw base64', () => {
+      const ollama = toOllamaRequest(
+        makeUnifiedRequest({
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Compare these' },
+                { type: 'image_url', imageUrl: 'data:image/png;base64,aW1hZ2Utb25l' },
+                { type: 'image_url', imageUrl: 'data:image/jpeg;base64,aW1hZ2UtdHdv' },
+                { type: 'image_url', imageUrl: 'aW1hZ2UtdGhyZWU=' },
+              ],
+            },
+          ],
+        }),
+      );
+
+      expect(ollama.messages[0]?.images).toEqual([
+        'aW1hZ2Utb25l',
+        'aW1hZ2UtdHdv',
+        'aW1hZ2UtdGhyZWU=',
+      ]);
+    });
+
     it('maps assistant toolCalls to tool_calls with parsed object arguments (#21)', () => {
       const ollama = toOllamaRequest(toolCallHistory('{"loc":"NY"}'));
 
