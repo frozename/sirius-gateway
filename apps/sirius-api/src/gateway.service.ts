@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import type {
@@ -13,7 +13,7 @@ import type {
   ProviderHealth,
   UsageObservationCarrier,
 } from '@sirius/core';
-import { ProviderRegistry } from '@sirius/core';
+import { ProviderRegistry, UnsupportedRequestError } from '@sirius/core';
 import { RoutingService } from '@sirius/routing';
 import { PolicyService } from '@sirius/policy';
 import { StreamingObserver, LatencyTracker } from '@sirius/observability';
@@ -96,6 +96,23 @@ export class GatewayService {
           throw lastError;
         }
       }
+    }
+
+    // The last provider tried refused the request as given, before any
+    // upstream call, so the caller gets its 4xx rather than a provider
+    // failure, even if earlier providers in the chain failed upstream.
+    if (lastError instanceof UnsupportedRequestError) {
+      throw new HttpException(
+        {
+          error: {
+            message: lastError.message,
+            type: 'invalid_request_error',
+            param: null,
+            code: lastError.code,
+          },
+        },
+        lastError.status,
+      );
     }
 
     const errorMessage = lastError

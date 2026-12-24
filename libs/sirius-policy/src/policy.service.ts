@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import type { ProviderExecutionContext } from '@nova/contracts';
+import { UnsupportedRequestError } from '@sirius/core';
 
 interface CircuitState {
   failures: number;
@@ -77,6 +78,11 @@ export class PolicyService {
         if (callerSignal?.aborted) {
           throw lastError;
         }
+        // Refused before any upstream call: the same request would be
+        // refused again, and the provider did nothing wrong.
+        if (lastError instanceof UnsupportedRequestError) {
+          throw lastError;
+        }
         this.recordFailure(providerName);
 
         if (attempt < this.maxRetries) {
@@ -128,6 +134,11 @@ export class PolicyService {
         // A caller abort is not a provider failure — the client is
         // gone, so don't retry and don't feed the circuit breaker.
         if (callerSignal?.aborted) {
+          throw lastError;
+        }
+        // Refused before any upstream call: the same request would be
+        // refused again, and the provider did nothing wrong.
+        if (lastError instanceof UnsupportedRequestError) {
           throw lastError;
         }
         this.recordFailure(providerName);
