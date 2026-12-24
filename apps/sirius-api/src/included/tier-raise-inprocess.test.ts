@@ -225,3 +225,19 @@ test('main exits 2 on bad arguments, 1 on a refusal and 0 on success', () => {
     process.umask(umask);
   }
 });
+
+test('a receipt that cannot be read or parsed is refused, not reported as a failed rehearsal', () => {
+  const a = archive('synthetic-existing');
+  const before = sha(a.target);
+  const notJson = join(dir, 'receipt');
+  writeFileSync(notJson, 'not json');
+  for (const receipt of [notJson, join(dir, 'absent-receipt')]) {
+    const { lines, log } = capture();
+    expect(() => rehearse({ ledger: a.target, receipt }, {}, log)).toThrow(
+      new Refusal('--receipt is not a readable receipt file; nothing was written'),
+    );
+    expect(lines.some((l) => l.startsWith('result') || l.startsWith('ledger'))).toBe(false);
+  }
+  expect(sha(a.target)).toBe(before);
+  expect(readdirSync(tmp)).toEqual([]);
+});
