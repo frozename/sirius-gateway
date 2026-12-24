@@ -7,6 +7,7 @@ import type {
   UnifiedFinishReason,
   UnifiedMessage,
 } from '@sirius/core';
+import { UnsupportedRequestError } from '@sirius/core';
 
 import type {
   OllamaChatRequest,
@@ -36,13 +37,54 @@ function parseToolArguments(raw: string): Record<string, unknown> {
   }
 }
 
+const UNSUPPORTED_IMAGE_URL_MESSAGE =
+  'The Ollama provider takes images inline only, as a data URL ' +
+  '(data:<mime>;base64,<payload>) or a raw base64 payload; it does not fetch image URLs.';
+
+/** Percent-decodes a non-base64 data URL body to its bytes (RFC 2397). */
+function percentDecodeToBytes(body: string): Uint8Array {
+  const encoder = new TextEncoder();
+  const bytes: number[] = [];
+  let literalStart = 0;
+  const flushLiteral = (end: number) => {
+    if (end > literalStart) bytes.push(...encoder.encode(body.slice(literalStart, end)));
+  };
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '%' || !/^[0-9a-f]{2}$/i.test(body.slice(i + 1, i + 3))) continue;
+    flushLiteral(i);
+    bytes.push(Number.parseInt(body.slice(i + 1, i + 3), 16));
+    i += 2;
+    literalStart = i + 1;
+  }
+  flushLiteral(body.length);
+  return Uint8Array.from(bytes);
+}
+
 /**
- * OpenAI-compatible clients send images as data:<mime>;base64,<payload>
- * URLs, but /api/chat takes the raw base64 payload and rejects the prefix.
+ * /api/chat takes raw base64 in `images` and never fetches a URL. Base64
+ * data URLs lose their prefix (#86); other data URLs are encoded locally;
+ * any other URL is refused here, before an upstream call (#87). Remote
+ * images are refused rather than fetched: a gateway-side fetch of a
+ * caller-chosen URL would need SSRF guards this repo does not have.
+ * Values with no scheme are taken as raw base64 and pass through.
  */
 function toOllamaImage(imageUrl: string): string {
-  const match = /^data:[^,]*;base64,/i.exec(imageUrl);
-  return match ? imageUrl.slice(match[0].length) : imageUrl;
+  const base64 = /^data:[^,]*;base64,/i.exec(imageUrl);
+  if (base64) return imageUrl.slice(base64[0].length);
+
+  if (/^data:/i.test(imageUrl)) {
+    const comma = imageUrl.indexOf(',');
+    if (comma === -1) {
+      throw new UnsupportedRequestError(UNSUPPORTED_IMAGE_URL_MESSAGE, 'unsupported_image_url');
+    }
+    return Buffer.from(percentDecodeToBytes(imageUrl.slice(comma + 1))).toString('base64');
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(imageUrl)) {
+    throw new UnsupportedRequestError(UNSUPPORTED_IMAGE_URL_MESSAGE, 'unsupported_image_url');
+  }
+
+  return imageUrl;
 }
 
 function mapMessage(msg: UnifiedMessage): OllamaMessage {
