@@ -70,6 +70,19 @@ describe('toOllamaRequest image URLs (#87)', () => {
       },
     );
 
+    it.each([
+      ' https://example.com/cat.png',
+      '\thttp://example.com/cat.png',
+      '//example.com/cat.png',
+      '//cdn.example.com/a/b.png?x=1',
+    ])('refuses the URL-like value %j that has no leading scheme', (url) => {
+      expect(refusalFor(url).code).toBe('unsupported_image_url');
+    });
+
+    it('refuses a raw value that cannot be base64', () => {
+      expect(refusalFor('not base64: cat.png').code).toBe('unsupported_image_url');
+    });
+
     it('refuses a data URL with no comma', () => {
       expect(refusalFor('data:image/png;base64').code).toBe('unsupported_image_url');
     });
@@ -101,6 +114,20 @@ describe('toOllamaRequest image URLs (#87)', () => {
       expect(imagesFor('data:,%zz')).toEqual([b64('%zz')]);
     });
 
+    it('encodes a body of over 1 MB with no percent escapes', () => {
+      const body = `<svg>${'a'.repeat(1_100_000)}</svg>`;
+      expect(imagesFor(`data:image/svg+xml;utf8,${body}`)).toEqual([b64(body)]);
+    });
+
+    it('encodes a body of over 1 MB made only of percent escapes', () => {
+      const body = '%41'.repeat(400_000);
+      expect(imagesFor(`data:,${body}`)).toEqual([b64('A'.repeat(400_000))]);
+    });
+
+    it('accepts a data URL with surrounding whitespace', () => {
+      expect(imagesFor('  data:image/png;base64,aW1hZ2Utb25l\n')).toEqual(['aW1hZ2Utb25l']);
+    });
+
     it('encodes an empty data URL body as an empty string', () => {
       expect(imagesFor('data:,')).toEqual(['']);
     });
@@ -113,6 +140,12 @@ describe('toOllamaRequest image URLs (#87)', () => {
 
     it('still passes a raw base64 payload through', () => {
       expect(imagesFor('aW1hZ2UtdGhyZWU=')).toEqual(['aW1hZ2UtdGhyZWU=']);
+    });
+
+    it('still passes a raw base64 payload that starts with slashes through', () => {
+      // A JPEG payload starts with "/9j/"; one that starts "//" is base64 too.
+      expect(imagesFor('/9j/4AAQSkZJRg==')).toEqual(['/9j/4AAQSkZJRg==']);
+      expect(imagesFor('//8AAP8=')).toEqual(['//8AAP8=']);
     });
   });
 });
