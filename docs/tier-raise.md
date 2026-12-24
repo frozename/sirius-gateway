@@ -27,7 +27,7 @@ Commands below use `admin=apps/sirius-api/src/included/admin.ts` from the reposi
    bun run rehearse:tier-raise --ledger "$ARCHIVE" --receipt "$RECEIPT"
    ```
 
-   Without `--ledger` it rehearses on a new ledger. It restores the archive into a fresh private directory and works only there, on synthetic pools alongside the stopped pools of the copy. It refuses the ledger configured in `SIRIUS_INCLUDED_DB` (by path or by file identity), a file that is not an `admin backup` archive matching its receipt, a file with SQLite sidecars, and an environment carrying provider credentials. It runs baseline, promote, config-only rollback and forward-revert rollback, prints one line per phase and ends with `result PASS  open attempts 0` or `result FAIL` and a non-zero exit. It removes its directory unless `--keep` is given.
+   Without `--ledger` it rehearses on a new ledger. It restores the archive into a fresh private directory and works only there, on synthetic pools alongside the stopped pools of the copy. It refuses the ledger configured in `SIRIUS_INCLUDED_DB` (by path or by file identity), a file that is not an `admin backup` archive matching its receipt, a receipt file it cannot read as JSON, a file with SQLite sidecars, and an environment carrying provider credentials. It runs baseline, promote, config-only rollback and forward-revert rollback, prints one line per phase and ends with `result PASS  open attempts 0` or `result FAIL` and a non-zero exit. It removes its directory unless `--keep` is given.
 
 ## Promote: generation bump and re-enrolment
 
