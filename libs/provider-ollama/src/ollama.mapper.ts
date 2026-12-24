@@ -36,6 +36,15 @@ function parseToolArguments(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * OpenAI-compatible clients send images as data:<mime>;base64,<payload>
+ * URLs, but /api/chat takes the raw base64 payload and rejects the prefix.
+ */
+function toOllamaImage(imageUrl: string): string {
+  const match = /^data:[^,]*;base64,/i.exec(imageUrl);
+  return match ? imageUrl.slice(match[0].length) : imageUrl;
+}
+
 function mapMessage(msg: UnifiedMessage): OllamaMessage {
   const content =
     typeof msg.content === 'string'
@@ -54,7 +63,7 @@ function mapMessage(msg: UnifiedMessage): OllamaMessage {
   if (typeof msg.content !== 'string') {
     const images = msg.content
       .filter((p) => p.type === 'image_url' && p.imageUrl)
-      .map((p) => p.imageUrl!);
+      .map((p) => toOllamaImage(p.imageUrl!));
     if (images.length > 0) result.images = images;
   }
 
