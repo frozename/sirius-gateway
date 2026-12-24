@@ -98,8 +98,9 @@ export class GatewayService {
       }
     }
 
-    // Every provider that could have taken the request refused it as
-    // given, so the caller gets a 4xx rather than a provider failure.
+    // The last provider tried refused the request as given, before any
+    // upstream call, so the caller gets its 4xx rather than a provider
+    // failure, even if earlier providers in the chain failed upstream.
     if (lastError instanceof UnsupportedRequestError) {
       throw new HttpException(
         {
