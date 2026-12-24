@@ -249,3 +249,26 @@ data: {"type": "message_stop"}`;
     expect(await collectUsage(second)).toStrictEqual([{ inputTokens: 0, outputTokens: 4, totalTokens: 4 }]);
   });
 });
+
+describe('parseAnthropicStream edge frames', () => {
+  it('yields one error event and stops when the response body is null', async () => {
+    const events: UnifiedStreamEvent[] = [];
+    for await (const event of parseAnthropicStream({ body: null } as Response)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([{ type: 'error', error: 'Response body is null' }]);
+  });
+
+  it('skips a data line that is not valid JSON and keeps parsing the next frame', async () => {
+    const sse =
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lost"}\n\n' +
+      sseFrom([{ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'kept' } }]);
+    const events: UnifiedStreamEvent[] = [];
+    for await (const event of parseAnthropicStream(createMockResponse(sse))) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([{ type: 'content_delta', delta: 'kept' }]);
+  });
+});

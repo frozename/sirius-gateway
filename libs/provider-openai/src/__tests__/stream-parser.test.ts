@@ -150,3 +150,14 @@ describe('parseOpenAiStream', () => {
     expect(events).toEqual([{ type: 'content_delta', delta: 'After' }]);
   });
 });
+
+describe('parseOpenAiStream without a body', () => {
+  it('yields one error event and stops when the response body is null', async () => {
+    const events: unknown[] = [];
+    for await (const event of parseOpenAiStream({ body: null } as Response)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([{ type: 'error', error: 'Response body is null' }]);
+  });
+});

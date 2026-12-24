@@ -10,3 +10,8 @@ test('priorities', () => {
   );
   expect(() => f(-1n, 0n, true, null, 1)).toThrow(RangeError);
 });
+test('negative settled is refused before pending or lag decide', () => {
+  expect(() => f(0n, -1n, true, null, 1)).toThrow('settled must be non-negative');
+  expect(() => f(0n, -1n, false, 0, 1)).toThrow(RangeError);
+  expect(f(0n, 0n, false, null, 1)).toBe('aligned');
+});

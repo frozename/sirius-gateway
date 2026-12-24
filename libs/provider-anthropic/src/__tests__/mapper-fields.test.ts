@@ -5,6 +5,7 @@ import {
   mapStopReason,
 } from '../anthropic.mapper';
 import type { AnthropicResponse } from '../anthropic.types';
+import type { UnifiedAiRequest } from '@sirius/core';
 import { makeUnifiedRequest } from '../../../../libs/sirius-core/src/__tests__/fixtures';
 
 /**
@@ -208,5 +209,52 @@ describe('anthropic.mapper stop reasons, request fields and content shapes', () 
       const res = fromAnthropicResponse(raw, 'anthropic-pin', 0);
       expect(res.usage).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
     });
+  });
+});
+
+describe('toAnthropicRequest image parts and unknown tool choices', () => {
+  it('sends an image_url part of user content as a text placeholder naming the URL', () => {
+    const req = toAnthropicRequest(
+      makeUnifiedRequest({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Look' },
+              { type: 'image_url', imageUrl: 'http://img.test/a.png' },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(req.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Look' },
+          { type: 'text', text: '[image: http://img.test/a.png]' },
+        ],
+      },
+    ]);
+  });
+
+  it('collapses a lone image_url part to its placeholder string', () => {
+    const req = toAnthropicRequest(
+      makeUnifiedRequest({
+        messages: [{ role: 'user', content: [{ type: 'image_url', imageUrl: 'http://img.test/b.png' }] }],
+      }),
+    );
+    expect(req.messages).toEqual([{ role: 'user', content: '[image: http://img.test/b.png]' }]);
+  });
+
+  it('drops a tool choice object that is not a function choice', () => {
+    const req = toAnthropicRequest(
+      makeUnifiedRequest({
+        tools: [{ type: 'function', function: { name: 'f1' } }],
+        toolChoice: { type: 'mystery' } as unknown as UnifiedAiRequest['toolChoice'],
+      }),
+    );
+    expect(req.tools).toHaveLength(1);
+    expect('tool_choice' in req).toBe(false);
   });
 });

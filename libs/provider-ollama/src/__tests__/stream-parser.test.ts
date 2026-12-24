@@ -104,3 +104,28 @@ describe('parseOllamaStream', () => {
     expect(events.at(-1)).toEqual({ type: 'done', finishReason: 'tool_calls' });
   });
 });
+
+describe('parseOllamaStream edge records', () => {
+  it('yields one error event and stops when the response body is null', async () => {
+    const events: UnifiedStreamEvent[] = [];
+    for await (const event of parseOllamaStream({ body: null } as Response)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([{ type: 'error', error: 'Response body is null' }]);
+  });
+
+  it('skips a malformed NDJSON record and keeps parsing the next one', async () => {
+    const ndjson =
+      '{"message":{"role":"assistant","content":"Hi"},"done":false}\n' +
+      '{"message":{"role":"assistant","content":"lost"\n' +
+      '{"message":{"role":"assistant","content":"!"},"done":false}\n';
+
+    const events = await collectEvents(ndjson);
+
+    expect(events).toEqual([
+      { type: 'content_delta', delta: 'Hi' },
+      { type: 'content_delta', delta: '!' },
+    ]);
+  });
+});
