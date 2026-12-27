@@ -26,6 +26,7 @@ export interface UnifiedResponseFormat {
 }
 
 export interface UnifiedAiRequest {
+  seed?: number;
   thinkingTokenBudget?: number;
   reasoningEffort?: string;
   templateEffort?: string;

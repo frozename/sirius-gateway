@@ -50,7 +50,9 @@ export interface OpenAiResponseFormat {
 }
 
 export interface OpenAiChatRequest {
+  seed?: number;
   thinking_token_budget?: number;
+  reasoning_budget_tokens?: number;
   reasoning_effort?: string;
   chat_template_kwargs?: { reasoning_effort?: string };
   model: string;

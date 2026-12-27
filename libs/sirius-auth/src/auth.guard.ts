@@ -29,7 +29,7 @@ export class BearerAuthGuard implements CanActivate {
     const request = context.switchToHttp().getRequest();
     const authorization = request.headers?.authorization as string | undefined;
 
-    if (!authorization || !authorization.startsWith('Bearer ')) {
+    if (!acceptsBearer(authorization, this.configService.get<string>('SIRIUS_API_KEYS'))) {
       throw new UnauthorizedException({
         error: {
           message: 'Invalid API key provided.',
@@ -39,27 +39,13 @@ export class BearerAuthGuard implements CanActivate {
         },
       });
     }
-
     const token = authorization.slice(7);
-    const validKeys =
-      this.configService
-        .get<string>('SIRIUS_API_KEYS')
-        ?.split(',')
-        .map((k) => k.trim())
-        .filter(Boolean) ?? [];
-
-    if (validKeys.length === 0 || !validKeys.includes(token)) {
-      throw new UnauthorizedException({
-        error: {
-          message: 'Invalid API key provided.',
-          type: 'authentication_error',
-          param: null,
-          code: 'invalid_api_key',
-        },
-      });
-    }
-
     request.apiKey = token;
     return true;
   }
+}
+
+export function acceptsBearer(authorization: string | undefined, configured: string | undefined): authorization is string {
+  if (!authorization?.startsWith('Bearer ')) return false;
+  return configured?.split(',').map(k => k.trim()).filter(Boolean).includes(authorization.slice(7)) ?? false;
 }

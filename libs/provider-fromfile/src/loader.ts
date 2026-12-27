@@ -19,6 +19,8 @@ export interface SiriusProviderFileEntry {
   apiKeyRef?: string;
   baseUrl?: string;
   displayName?: string;
+  /** Models this provider serves, with their capabilities. Checked by servedModels(). */
+  serves?: unknown;
 }
 
 export function resolveFilePath(env: NodeJS.ProcessEnv = process.env): string {

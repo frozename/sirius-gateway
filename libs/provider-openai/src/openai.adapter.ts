@@ -9,6 +9,7 @@ import type {
   UnifiedEmbeddingResponse,
   UnifiedStreamEvent,
 } from '@sirius/core';
+import { onlyModel } from '@sirius/core';
 import type { ProviderExecutionContext } from '@nova/contracts';
 
 import {
@@ -24,15 +25,53 @@ import type {
   OpenAiModelList,
 } from './openai.types.js';
 
+/** A model a provider entry serves, with what it can do. */
+export interface ServedModel {
+  id: string;
+  /** Tool calls, JSON mode, seed and reasoning replay. */
+  tools: boolean;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+}
+
+export interface OpenAiAdapterOptions {
+  /** Provider name; defaults to 'openai'. */
+  name?: string;
+  /** When set, only these models are listed, and the stream reports upstream error frames. */
+  models?: readonly ServedModel[];
+}
+
 @Injectable()
 export class OpenAiAdapter implements AiProvider {
-  readonly name = 'openai';
+  readonly name: string;
   private readonly logger = new Logger(OpenAiAdapter.name);
+  private readonly served?: ReadonlyMap<string, ServedModel>;
 
   constructor(
     private readonly apiKey: string,
     private readonly baseUrl: string = 'https://api.openai.com',
-  ) {}
+    options: OpenAiAdapterOptions = {},
+  ) {
+    this.name = options.name ?? 'openai';
+    if (options.models) this.served = new Map(options.models.map((m) => [m.id, m]));
+  }
+
+  private agentic(model: string): boolean {
+    if (this.served?.get(model)?.tools === true) return true;
+    const only = onlyModel();
+    return only !== undefined && only.provider === this.name && only.model === model;
+  }
+
+  /** True when a listed model is the only model and this provider serves it. */
+  private isOnlyModel(m: ModelInfo): boolean {
+    const only = onlyModel();
+    return (
+      only !== undefined &&
+      only.provider === this.name &&
+      only.model === m.id &&
+      (only.ownedBy === undefined || m.ownedBy === only.ownedBy)
+    );
+  }
 
   private get localSplash(): boolean {
     if (process.env.SIRIUS_QWEN_SPLASH !== '1') return false;
@@ -51,7 +90,8 @@ export class OpenAiAdapter implements AiProvider {
     request: UnifiedAiRequest,
     context?: ProviderExecutionContext,
   ): Promise<UnifiedAiResponse> {
-    const openAiRequest = toOpenAiRequest({ ...request, stream: false }, this.localSplash);
+    const agentic = this.agentic(request.model);
+    const openAiRequest = toOpenAiRequest({ ...request, stream: false }, this.localSplash, agentic);
     const start = Date.now();
 
     const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
@@ -72,7 +112,7 @@ export class OpenAiAdapter implements AiProvider {
     }
 
     const raw = (await res.json()) as OpenAiChatResponse;
-    return fromOpenAiResponse(raw, this.name, Date.now() - start);
+    return fromOpenAiResponse(raw, this.name, Date.now() - start, agentic);
   }
 
   // ── Chat completion (streaming) ─────────────────────────────────
@@ -81,7 +121,11 @@ export class OpenAiAdapter implements AiProvider {
     request: UnifiedAiRequest,
     signal?: AbortSignal,
   ): AsyncIterable<UnifiedStreamEvent> {
-    const openAiRequest = toOpenAiRequest({ ...request, stream: true }, this.localSplash);
+    const openAiRequest = toOpenAiRequest(
+      { ...request, stream: true },
+      this.localSplash,
+      this.agentic(request.model),
+    );
 
     const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
@@ -102,7 +146,7 @@ export class OpenAiAdapter implements AiProvider {
       return;
     }
 
-    yield* parseOpenAiStream(res);
+    yield* parseOpenAiStream(res, { streamErrors: this.served !== undefined });
   }
 
   // ── Embeddings ──────────────────────────────────────────────────
@@ -140,6 +184,8 @@ export class OpenAiAdapter implements AiProvider {
     const res = await fetch(`${this.baseUrl}/v1/models`, {
       method: 'GET',
       headers: this.headers(),
+      // A hung listing must not hold up the gateway; chat requests have their own limits.
+      ...(this.served ? { signal: AbortSignal.timeout(10_000) } : {}),
     });
 
     if (!res.ok) {
@@ -152,7 +198,7 @@ export class OpenAiAdapter implements AiProvider {
     }
 
     const raw = (await res.json()) as OpenAiModelList;
-    return raw.data.map((m) => ({
+    const listed = raw.data.map((m): ModelInfo => ({
       id: m.id,
       provider: this.name,
       created: m.created,
@@ -161,6 +207,21 @@ export class OpenAiAdapter implements AiProvider {
         ? { contextWindow: m.max_model_len }
         : {}),
     }));
+    const marked = listed.map((m) => (this.isOnlyModel(m) ? { ...m, agentic: true } : m));
+    const served = this.served;
+    if (!served) return marked;
+    // Only the configured models, and only while the upstream still offers them.
+    return marked.flatMap((m) => {
+      const s = served.get(m.id);
+      if (!s) return [];
+      return [{
+        ...m,
+        exactId: true,
+        ...(s.tools ? { agentic: true } : {}),
+        ...(s.contextWindow ? { contextWindow: s.contextWindow } : {}),
+        ...(s.maxOutputTokens ? { maxOutputTokens: s.maxOutputTokens } : {}),
+      }];
+    });
   }
 
   // ── Health ──────────────────────────────────────────────────────

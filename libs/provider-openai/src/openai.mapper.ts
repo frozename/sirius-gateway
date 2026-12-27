@@ -44,7 +44,7 @@ function mapMessage(msg: UnifiedMessage, splash: boolean): OpenAiMessage {
   return base;
 }
 
-export function toOpenAiRequest(unified: UnifiedAiRequest, localSplash = false): OpenAiChatRequest {
+export function toOpenAiRequest(unified: UnifiedAiRequest, localSplash = false, agentic = false): OpenAiChatRequest {
   const splash =
     localSplash &&
     (unified.model === 'mlx-community/Qwen4-35B-A3B-4bit' ||
@@ -52,10 +52,13 @@ export function toOpenAiRequest(unified: UnifiedAiRequest, localSplash = false):
       unified.model === 'Jundot/Qwen4-35B-A3B-oQ4h-mtp');
   const req: OpenAiChatRequest = {
     model: unified.model,
-    messages: unified.messages.map((msg) => mapMessage(msg, splash)),
+    messages: unified.messages.map((msg) => mapMessage(msg, splash || agentic)),
     stream: unified.stream,
   };
 
+  if (agentic && unified.seed !== undefined) req.seed = unified.seed;
+  if (agentic && unified.thinkingTokenBudget !== undefined)
+    req.reasoning_budget_tokens = unified.thinkingTokenBudget;
   if (splash) {
     if (unified.thinkingTokenBudget !== undefined) {
       req.thinking_token_budget = unified.thinkingTokenBudget;
@@ -130,6 +133,7 @@ export function fromOpenAiResponse(
   raw: OpenAiChatResponse,
   provider: string,
   latencyMs: number,
+  agentic = false,
 ): UnifiedAiResponse {
   const choice = raw.choices[0];
   const content: UnifiedContent[] = [];
@@ -164,6 +168,9 @@ export function fromOpenAiResponse(
   }
 
   return {
+    ...(agentic && choice?.message.reasoning_content && choice.message.tool_calls?.length
+      ? { metadata: { reasoningContent: choice.message.reasoning_content } }
+      : {}),
     id: raw.id,
     model: raw.model,
     provider,
