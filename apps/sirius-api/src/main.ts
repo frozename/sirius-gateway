@@ -1,4 +1,8 @@
 import 'reflect-metadata';
+import { assertLocalServerAllowed, localServerEnabled, serveLocal } from './local-server';
+import { GatewayService } from './gateway.service';
+import { ModelDiscoveryService } from '@sirius/model-registry';
+import { OpenAiCompatService } from '@sirius/compat-openai';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -10,6 +14,7 @@ import { RoutingService } from '@sirius/routing';
 import { ProviderRegistry } from '@sirius/core';
 
 async function bootstrap() {
+  assertLocalServerAllowed(privateProfile);
   const bodyLimit = Number(process.env.SIRIUS_BODY_LIMIT_BYTES ?? 1_048_576);
   if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1) {
     throw new Error('SIRIUS_BODY_LIMIT_BYTES must be a positive integer');
@@ -43,6 +48,18 @@ async function bootstrap() {
   const port = config.get<number>('SIRIUS_PORT', 3000);
   const host = privateProfile ? '127.0.0.1' : config.get<string>('SIRIUS_HOST', '0.0.0.0');
 
+  // The local server: bearer keys, 127.0.0.1 only, no browsers, native stream cancellation.
+  if (localServerEnabled()) {
+    await app.init();
+    const registry = app.get(ModelRegistryService);
+    const discovery = app.get(ModelDiscoveryService);
+    serveLocal(app.get(GatewayService), app.get(OpenAiCompatService), Number(port), bodyLimit,
+      async (models) => {
+        const missing = new Set(models.filter((m) => !registry.resolveModel(m.id)).map((m) => m.provider));
+        for (const provider of missing) await discovery.backfillProviderByName(provider);
+      });
+    return;
+  }
   await app.listen(port, host);
 
   const logger = app.get(Logger);

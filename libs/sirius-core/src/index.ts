@@ -2,6 +2,7 @@ export * from './types/index';
 export * from './provider.interface';
 export * from './provider-registry';
 export * from './core.module';
+export * from './only-model';
 
 /**
  * Nova — canonical AI-provider contracts that are replacing sirius's

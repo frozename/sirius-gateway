@@ -113,6 +113,28 @@ unchanged.
   alongside llamactl) or `SIRIUS_PROVIDERS_YAML` env var pointing at
   an alternate file. Each entry binds an upstream adapter name to
   optional `baseUrl` + `apiKeyRef` (env var name or absolute path).
+  An entry can also list the models it serves under `serves`; only
+  those are listed and routed, while the upstream still offers them:
+
+  ```yaml
+  providers:
+    - name: hosted
+      kind: openai-compatible
+      baseUrl: https://api.example.com/v1
+      apiKeyRef: $HOSTED_API_KEY
+      serves:
+        - id: model-a
+          tools: true
+          contextWindow: 131072
+          maxOutputTokens: 8192
+        - model-b
+  ```
+
+  Rules, checked at load: `serves` is only accepted for `openai` and
+  `openai-compatible` kinds; `baseUrl` must end in `/v1` and use https
+  unless it is on this machine (127.0.0.1, localhost, [::1]); unknown
+  keys on the entry or on a served model are rejected, and a model
+  given as a bare string has tools off.
 - **Routing strategy** — default is round-robin over healthy
   providers; override via env / config.
 - **Policy** — retry count, circuit-breaker thresholds, per-provider

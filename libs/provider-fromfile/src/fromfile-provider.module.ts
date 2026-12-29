@@ -8,7 +8,13 @@ import type {
   UnifiedAiRequest,
   UnifiedContentPart,
 } from '@sirius/core';
-import { loadProvidersFile, resolveApiKeyRef, resolveFilePath } from './loader.js';
+import { OpenAiAdapter, type ServedModel } from '@sirius/provider-openai';
+import {
+  loadProvidersFile,
+  resolveApiKeyRef,
+  resolveFilePath,
+  type SiriusProviderFileEntry,
+} from './loader.js';
 
 /**
  * Anthropic's public API version. The `/v1/models` + `/v1/messages`
@@ -58,6 +64,71 @@ function novaProviderFor(entry: {
     baseUrl,
     apiKey,
   });
+}
+
+const SERVED_KEYS = new Set(['id', 'tools', 'contextWindow', 'maxOutputTokens']);
+const positive = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) > 0);
+
+/**
+ * Validate an entry's `serves` list. Any malformed item rejects the whole
+ * entry, so a typo never silently drops a model or a capability.
+ */
+export function servedModels(entry: SiriusProviderFileEntry): ServedModel[] | undefined {
+  if (entry.serves === undefined) return undefined;
+  if (!Array.isArray(entry.serves) || entry.serves.length === 0) {
+    throw new Error('serves must be a non-empty list');
+  }
+  const seen = new Set<string>();
+  return entry.serves.map((item, i) => {
+    const s = typeof item === 'string' ? { id: item } : item;
+    if (typeof s !== 'object' || s === null || Array.isArray(s)) throw new Error(`serves[${i}] is not a model`);
+    const unknown = Object.keys(s).filter((k) => !SERVED_KEYS.has(k));
+    if (unknown.length) throw new Error(`serves[${i}] has unknown keys: ${unknown.join(', ')}`);
+    const m = s as Record<string, unknown>;
+    if (typeof m.id !== 'string' || !m.id.trim() || m.id !== m.id.trim()) throw new Error(`serves[${i}].id is invalid`);
+    if (seen.has(m.id)) throw new Error(`serves lists ${m.id} twice`);
+    seen.add(m.id);
+    if (m.tools !== undefined && typeof m.tools !== 'boolean') throw new Error(`serves[${i}].tools must be true or false`);
+    if (!positive(m.contextWindow) || !positive(m.maxOutputTokens)) throw new Error(`serves[${i}] has an invalid token limit`);
+    return {
+      id: m.id,
+      tools: m.tools === true,
+      ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow as number } : {}),
+      ...(m.maxOutputTokens !== undefined ? { maxOutputTokens: m.maxOutputTokens as number } : {}),
+    };
+  });
+}
+
+/**
+ * Build the adapter for one entry. An entry with `serves` uses the full
+ * OpenAI adapter under its own name, so tool calls, reasoning and usage
+ * pass through; other entries keep the text-only translator.
+ */
+const ENTRY_KEYS = new Set(['name', 'kind', 'apiKeyRef', 'baseUrl', 'displayName', 'ownership', 'serves']);
+
+export function adapterFor(entry: SiriusProviderFileEntry): AiProvider {
+  // A misspelled key (such as `serve`) must not quietly fall back to the text-only adapter.
+  const unknown = Object.keys(entry).filter((k) => !ENTRY_KEYS.has(k));
+  if (unknown.length) throw new Error(`unknown keys: ${unknown.join(', ')}`);
+  const models = servedModels(entry);
+  if (!models) {
+    const adapter = toSiriusAdapter(entry.name, novaProviderFor(entry));
+    return entry.kind === 'anthropic' ? overlayAnthropicNativeAuth(adapter, entry) : adapter;
+  }
+  if (entry.kind !== 'openai' && entry.kind !== 'openai-compatible') {
+    throw new Error(`serves is only supported for openai and openai-compatible, not ${entry.kind}`);
+  }
+  const baseUrl = (entry.baseUrl ?? DEFAULT_BASE_URLS[entry.kind] ?? '').replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/]+(\/.*)?\/v1$/.test(baseUrl)) {
+    throw new Error('baseUrl must end in /v1 for an entry with serves');
+  }
+  const { protocol, hostname } = new URL(baseUrl);
+  if (protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(hostname)) {
+    throw new Error('baseUrl must use https unless it is on this machine');
+  }
+  const apiKey = resolveApiKeyRef(entry.apiKeyRef);
+  if (entry.apiKeyRef && !apiKey) throw new Error('apiKeyRef resolved to an empty key');
+  return new OpenAiAdapter(apiKey, baseUrl.slice(0, -'/v1'.length), { name: entry.name, models });
 }
 
 /**
@@ -426,11 +497,7 @@ export function reconcileFromFileProviders(
   const ownedAfter: string[] = [];
   for (const entry of entries) {
     try {
-      const core = novaProviderFor(entry);
-      let adapter = toSiriusAdapter(entry.name, core);
-      if (entry.kind === 'anthropic') {
-        adapter = overlayAnthropicNativeAuth(adapter, entry);
-      }
+      const adapter = adapterFor(entry);
       const wasPresent = registry.get(entry.name) !== undefined;
       registry.register(adapter);
       ownedAfter.push(entry.name);
@@ -440,6 +507,11 @@ export function reconcileFromFileProviders(
         added.push(entry.name);
       }
     } catch (err) {
+      // Fail closed: a rejected entry must not keep serving with its old settings or key.
+      if (prev.has(entry.name)) {
+        registry.unregister(entry.name);
+        removed.push(entry.name);
+      }
       skipped.push({ name: entry.name, reason: (err as Error).message });
     }
   }
@@ -519,11 +591,7 @@ export class FromFileProviderModule {
             const owned: string[] = [];
             for (const entry of entries) {
               try {
-                const core = novaProviderFor(entry);
-                let adapter = toSiriusAdapter(entry.name, core);
-                if (entry.kind === 'anthropic') {
-                  adapter = overlayAnthropicNativeAuth(adapter, entry);
-                }
+                const adapter = adapterFor(entry);
                 registry.register(adapter);
                 adapters.push(adapter);
                 owned.push(entry.name);

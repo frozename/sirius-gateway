@@ -1,6 +1,7 @@
 // ── Chat Completion Request ────────────────────────────────────────
 
 export interface OpenAiChatCompletionRequest {
+  seed?: number;
   thinking_token_budget?: number;
   reasoning_effort?: string;
   chat_template_kwargs?: { reasoning_effort?: string };

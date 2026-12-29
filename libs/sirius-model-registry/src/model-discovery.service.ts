@@ -181,7 +181,7 @@ export function toCapabilityMatrix(
       rawId === 'local/Qwen4-35B-A3B-oQ4e-mtp' ||
       rawId === 'Jundot/Qwen4-35B-A3B-oQ4h-mtp') &&
     info.contextWindow === 524288;
-  const { canonical, original, hadPrefix } = splash
+  const { canonical, original, hadPrefix } = splash || info.exactId === true
     ? { canonical: rawId, original: rawId, hadPrefix: false }
     : normalizeModelId(rawId);
   const embeddings = looksLikeEmbeddingModel(canonical);
@@ -199,17 +199,17 @@ export function toCapabilityMatrix(
     capabilities: {
       chat: !embeddings,
       streaming: !embeddings,
-      tools: splash,
+      tools: splash || info.agentic === true,
       embeddings,
       vision: false,
-      jsonMode: false,
+      jsonMode: info.agentic === true,
     },
     // Conservative defaults — real context window depends on the
     // specific weights each upstream serves. Routing uses this only
     // for cost scoring, and the downstream call still enforces the
     // actual limit.
     contextWindow: info.contextWindow ?? 8_192,
-    maxOutputTokens: embeddings ? 0 : splash ? 16_384 : 4_096,
+    maxOutputTokens: embeddings ? 0 : info.maxOutputTokens ?? (splash ? 16_384 : 4_096),
   };
 }
 

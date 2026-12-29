@@ -12,7 +12,9 @@ import { mapFinishReason } from './openai.mapper.js';
  */
 export async function* parseOpenAiStream(
   response: Response,
+  options: { streamErrors?: boolean } = {},
 ): AsyncIterable<UnifiedStreamEvent> {
+  const streamErrors = options.streamErrors === true;
   const body = response.body;
   if (!body) {
     yield { type: 'error', error: 'Response body is null' };
@@ -34,19 +36,20 @@ export async function* parseOpenAiStream(
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        yield* processLine(line);
+        yield* processLine(line, streamErrors);
       }
     }
 
     if (buffer.trim()) {
-      yield* processLine(buffer);
+      yield* processLine(buffer, streamErrors);
     }
   } finally {
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
 
-function* processLine(line: string): Iterable<UnifiedStreamEvent> {
+function* processLine(line: string, streamErrors = false): Iterable<UnifiedStreamEvent> {
   const trimmed = line.trim();
 
   // Skip empty lines and comments
@@ -67,6 +70,15 @@ function* processLine(line: string): Iterable<UnifiedStreamEvent> {
     chunk = JSON.parse(data);
   } catch {
     return; // Skip malformed JSON
+  }
+
+  // A provider can report a failure (such as exhausted credits) inside the stream.
+  const failure = streamErrors
+    ? (chunk as { error?: { code?: string } | null }).error
+    : undefined;
+  if (failure) {
+    yield { type: 'error', error: `Upstream stream error: ${String(failure.code ?? 'unknown').slice(0, 80)}` };
+    return;
   }
 
   const usageEvent = toUsageEvent(chunk);

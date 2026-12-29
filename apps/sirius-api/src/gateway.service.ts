@@ -13,7 +13,7 @@ import type {
   ProviderHealth,
   UsageObservationCarrier,
 } from '@sirius/core';
-import { ProviderRegistry } from '@sirius/core';
+import { onlyModel, ProviderRegistry } from '@sirius/core';
 import { RoutingService } from '@sirius/routing';
 import { PolicyService } from '@sirius/policy';
 import { StreamingObserver, LatencyTracker } from '@sirius/observability';
@@ -238,6 +238,15 @@ export class GatewayService {
   }
 
   async listModels(): Promise<ModelInfo[]> {
+    const only = onlyModel();
+    if (only) {
+      const provider = this.providerRegistry.get(only.provider);
+      if (!provider) return [];
+      const models = await provider.listModels();
+      return models.filter(
+        (m) => m.id === only.model && (only.ownedBy === undefined || m.ownedBy === only.ownedBy),
+      );
+    }
     const allModels: ModelInfo[] = [];
     const providers = this.providerRegistry.getAll();
 
@@ -282,11 +291,18 @@ export class GatewayService {
   private buildProviderChain(decision: RoutingDecision): { provider: AiProvider; modelId: string }[] {
     const chain: { provider: AiProvider; modelId: string }[] = [];
 
+    const only = onlyModel();
+    if (only && (decision.selectedProvider !== only.provider || decision.selectedModel !== only.model)) {
+      throw new Error('Model is not the only model this gateway serves');
+    }
+
     // Primary provider
     const primary = this.providerRegistry.get(decision.selectedProvider);
     if (primary) {
       chain.push({ provider: primary, modelId: decision.selectedModel });
     }
+
+    if (only) return chain;
 
     // Fallback chain
     for (const fallback of decision.fallbackChain) {

@@ -156,6 +156,7 @@ export class OpenAiCompatService {
       }
       request.thinkingTokenBudget = budget;
     }
+    if (Number.isSafeInteger(body.seed)) request.seed = body.seed;
     if (typeof body.reasoning_effort === 'string') request.reasoningEffort = body.reasoning_effort;
     if (typeof body.chat_template_kwargs?.reasoning_effort === 'string') {
       request.templateEffort = body.chat_template_kwargs.reasoning_effort;
@@ -353,6 +354,7 @@ export class OpenAiCompatService {
       role: 'assistant';
       content: string | null;
       tool_calls?: OpenAiToolCallMsg[];
+      reasoning_content?: string;
     } = {
       role: 'assistant',
       content: textContent,
@@ -360,6 +362,9 @@ export class OpenAiCompatService {
 
     if (toolCalls.length > 0) {
       message.tool_calls = toolCalls;
+      if (typeof response.metadata?.reasoningContent === 'string') {
+        message.reasoning_content = response.metadata.reasoningContent;
+      }
     }
 
     return {
