@@ -156,6 +156,23 @@ test('import refuses extra arguments and statements that fail the schema', () =>
   expect(rows()).toEqual({ pools: [], history: [] });
 });
 
+test('import refuses a pool argument that differs from the statement poolId, writing nothing', () => {
+  for (const pool of ['review-b', 'review-unknown', '../review-a', '']) {
+    expect(() => admin(['import', pool], statement())).toThrow(
+      'usage: admin import [<pool>] < statement.json',
+    );
+  }
+  expect(rows()).toEqual({ pools: [], history: [] });
+});
+
+test('import with a pool argument equal to the statement poolId imports as without one', () => {
+  expect(admin(['import', 'review-a'], statement())).toBe(true);
+  const [pool] = rows().pools;
+  expect(pool!.pool).toBe('review-a');
+  expect(JSON.parse(pool!.statement).credentialHash).toBe(digest(keyO));
+  expect(rows().history).toEqual([{ action: 'statement' }]);
+});
+
 test('history drops credentialHash from every object detail and keeps the rest', () => {
   const g = statement();
   expect(admin(['import'], g)).toBe(true);

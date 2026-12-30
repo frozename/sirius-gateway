@@ -8,6 +8,10 @@ import { formatSimpleUsd, parseSimpleAmount, SimpleStore, simplePath } from './s
 
 const SIMPLE_RELEASE_WARNING =
   'Use release only for a call known not to have been billed; a live call that later completes is still charged.';
+const IMPORT_USAGE =
+  'usage: admin import [<pool>] < statement.json (a pool argument must equal the statement poolId)';
+
+class UsageError extends Error {}
 
 function simpleAdmin(args: string[]) {
   const [sub, pool, argument, ...extra] = args;
@@ -97,6 +101,7 @@ export function admin([cmd, target, ...rest]: string[], input?: unknown): unknow
         return true;
       case 'import': {
         const g = grantSchema.omit({ credentialHash: true }).parse(input);
+        if (target !== undefined && target !== g.poolId) throw new UsageError(IMPORT_USAGE);
         const { providers, manifestHash } = loadIncluded();
         const provider = providers.find(
           (p) =>
@@ -204,11 +209,13 @@ if (import.meta.main) {
       console.error('Reinstate refused: ' + String(result.refused));
       process.exitCode = 1;
     }
-  } catch {
+  } catch (error) {
     console.error(
-      args[0] === 'simple'
-        ? 'Simple pool administration refused. Check command, inventory, amount and protected database path.'
-        : 'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
+      error instanceof UsageError
+        ? error.message
+        : args[0] === 'simple'
+          ? 'Simple pool administration refused. Check command, inventory, amount and protected database path.'
+          : 'Included administration refused. Check command, protected paths, inventory, evidence and statement schema.',
     );
     process.exitCode = 1;
   }
