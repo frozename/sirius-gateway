@@ -138,6 +138,20 @@ test('import reads the statement from stdin; true exits 0, a refusal prints fals
   ]);
 });
 
+test('import refuses a mismatched pool argument with a usage line, extra arguments with the fixed refusal', () => {
+  // Killing mutations: dropping the pool comparison (exit 0, pool imported),
+  // or printing the fixed refusal for a usage error (no usage line).
+  expect(cli(['init']).code).toBe(0);
+  const manifestHash = JSON.parse(cli(['manifest']).out) as string;
+  const input = JSON.stringify(statement(manifestHash));
+  const usage =
+    'usage: admin import [<pool>] < statement.json (a pool argument must equal the statement poolId)\n';
+  expect(cli(['import', 'review-b'], input)).toEqual({ code: 1, out: '', err: usage });
+  expect(cli(['import', 'review-a', 'extra'], input)).toEqual({ code: 1, out: '', err: INCLUDED });
+  expect(cli(['history', 'review-a'])).toEqual({ code: 0, out: '[]\n', err: '' });
+  expect(cli(['import', 'review-a'], input)).toEqual({ code: 0, out: 'true\n', err: '' });
+});
+
 test('a statement command with empty or malformed stdin is refused without detail', () => {
   expect(cli(['init']).code).toBe(0);
   for (const stdin of ['', 'not json', '{"poolId":']) {

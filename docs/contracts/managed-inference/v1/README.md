@@ -45,7 +45,7 @@ bun "$admin" import < reviewed-statement.json
 bun "$admin" history review-a
 ```
 
-Run init only on a new ledger. The statement schema is `grantSchema` in `libs/sirius-policy/src/credits/ledger.ts` excluding credentialHash, which the importer derives from the current provider binding. Required keys follow.
+Run init only on a new ledger. The full form is `import [<pool>] < statement.json`. The pool argument is optional: the statement's poolId always selects the pool. When a pool argument is given and differs from that poolId, import prints a usage line on stderr, exits nonzero and imports nothing. More than one argument is refused like any other command. The statement schema is `grantSchema` in `libs/sirius-policy/src/credits/ledger.ts` excluding credentialHash, which the importer derives from the current provider binding. Required keys follow.
 
 - poolId, kind, org, lot, generation and monotonic revision identify the entitlement. Keep stable identifiers through refreshes. One active lot per provider, no overlap.
 - issuedAt, observedAt, expiresAt and evidenceUntil use Unix milliseconds. Maximum 24-hour evidence age, two-minute freshness guard, one-hour expiry guard. Renewal requires new evidence and no pending sends.
