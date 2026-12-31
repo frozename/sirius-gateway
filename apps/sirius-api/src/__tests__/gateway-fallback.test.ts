@@ -169,6 +169,19 @@ describe('GatewayService fallback chain', () => {
     expect(p2.seen.models).toEqual(['m4']);
   });
 
+  it('keeps every segment of a fallback model id that itself contains a slash', async () => {
+    const p1 = provider('p1', () => new Error('p1 down'));
+    const p2 = provider('p2', () => 'ok');
+    const { service } = gateway([p1.provider, p2.provider], {
+      selectedProvider: 'p1',
+      selectedModel: 'm1',
+      fallbackChain: ['p2/org/model-7b'],
+    });
+    const res = await service.createResponse(makeUnifiedRequest());
+    expect(p2.seen.models).toEqual(['org/model-7b']);
+    expect(res._gatewayMeta?.model).toBe('org/model-7b');
+  });
+
   it('surfaces the routing reason when no provider was selected', async () => {
     const p1 = provider('p1', () => 'ok');
     const { service } = gateway([p1.provider], {
