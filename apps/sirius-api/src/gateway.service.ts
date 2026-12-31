@@ -316,7 +316,11 @@ export class GatewayService {
 
     // Fallback chain
     for (const fallback of decision.fallbackChain) {
-      const [providerName, modelId] = fallback.split('/');
+      // Split on the first '/' only: model ids may themselves contain slashes.
+      const slash = fallback.indexOf('/');
+      if (slash < 0) continue;
+      const providerName = fallback.slice(0, slash);
+      const modelId = fallback.slice(slash + 1);
       if (!providerName || !modelId) continue;
       const provider = this.providerRegistry.get(providerName);
       if (provider && provider.name !== decision.selectedProvider) {
