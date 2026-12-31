@@ -107,6 +107,49 @@ describe('GatewayService fallback chain', () => {
     expect(recorded).toEqual([['p2', 11]]);
   });
 
+  it('reports fallbackUsed when the routed primary is not registered', async () => {
+    const p2 = provider('p2', () => 'ok');
+    const { service, recorded } = gateway([p2.provider], {
+      selectedProvider: 'ghost',
+      selectedModel: 'm1',
+      fallbackChain: ['p2/m2'],
+    });
+    const res = await service.createResponse(makeUnifiedRequest({ model: 'alias' }));
+    expect(p2.seen.models).toEqual(['m2']);
+    expect(res._gatewayMeta).toEqual({
+      provider: 'p2',
+      model: 'm2',
+      strategy: 's',
+      tokensUsed: 15,
+      providerLatencyMs: 11,
+      fallbackUsed: true,
+    });
+    expect(recorded).toEqual([['p2', 11]]);
+  });
+
+  it('reports fallbackUsed false when the registered primary serves', async () => {
+    const p1 = provider('p1', () => 'ok');
+    const p2 = provider('p2', () => 'ok');
+    const { service } = gateway([p1.provider, p2.provider], P1_THEN_P2);
+    const res = await service.createResponse(makeUnifiedRequest());
+    expect(res._gatewayMeta.provider).toBe('p1');
+    expect(res._gatewayMeta.fallbackUsed).toBe(false);
+    expect(p2.seen.models).toEqual([]);
+  });
+
+  it('streams from the first fallback when the routed primary is not registered', async () => {
+    const p2 = provider('p2', () => 'ok');
+    const { service } = gateway([p2.provider], {
+      selectedProvider: 'ghost',
+      selectedModel: 'm1',
+      fallbackChain: ['p2/m2'],
+    });
+    expect(await collect(service.streamResponse(makeUnifiedRequest()))).toEqual([
+      { type: 'content_delta', delta: 'from p2' },
+    ]);
+    expect(p2.seen.models).toEqual(['m2']);
+  });
+
   it('skips fallback entries for the primary, unknown providers and malformed ids', async () => {
     const p1 = provider('p1', () => new Error('p1 down'));
     const p2 = provider('p2', () => new Error('p2 down'));

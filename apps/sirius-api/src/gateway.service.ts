@@ -67,7 +67,7 @@ export class GatewayService {
     let lastError: Error | undefined;
 
     for (let i = 0; i < providers.length; i++) {
-      const { provider, modelId } = providers[i]!;
+      const { provider, modelId, fallback } = providers[i]!;
       try {
         const enrichedRequest = { ...request, model: modelId };
         const response = await this.policyService.executeWithPolicy(
@@ -86,7 +86,7 @@ export class GatewayService {
             strategy: decision.strategy,
             tokensUsed: response.usage.totalTokens,
             providerLatencyMs: response.latencyMs,
-            fallbackUsed: i > 0,
+            fallbackUsed: fallback,
           },
         };
       } catch (error) {
@@ -299,13 +299,19 @@ export class GatewayService {
     });
   }
 
-  private buildProviderChain(decision: RoutingDecision): { provider: AiProvider; modelId: string }[] {
-    const chain: { provider: AiProvider; modelId: string }[] = [];
+  /**
+   * Each entry records whether it is a fallback, so a chain whose routed
+   * primary is not registered still reports its first entry as one.
+   */
+  private buildProviderChain(
+    decision: RoutingDecision,
+  ): { provider: AiProvider; modelId: string; fallback: boolean }[] {
+    const chain: { provider: AiProvider; modelId: string; fallback: boolean }[] = [];
 
     // Primary provider
     const primary = this.providerRegistry.get(decision.selectedProvider);
     if (primary) {
-      chain.push({ provider: primary, modelId: decision.selectedModel });
+      chain.push({ provider: primary, modelId: decision.selectedModel, fallback: false });
     }
 
     // Fallback chain
@@ -314,7 +320,7 @@ export class GatewayService {
       if (!providerName || !modelId) continue;
       const provider = this.providerRegistry.get(providerName);
       if (provider && provider.name !== decision.selectedProvider) {
-        chain.push({ provider, modelId });
+        chain.push({ provider, modelId, fallback: true });
       }
     }
 
