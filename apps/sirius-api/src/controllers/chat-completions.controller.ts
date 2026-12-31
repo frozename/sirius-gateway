@@ -61,20 +61,10 @@ export class ChatCompletionsController {
           }
 
           if (event.type === 'error') {
-            const errorChunk = {
-              id: responseId,
-              object: 'chat.completion.chunk' as const,
-              created: Math.floor(Date.now() / 1000),
-              model: request.model,
-              choices: [
-                {
-                  index: 0,
-                  delta: {},
-                  finish_reason: 'error',
-                },
-              ],
-            };
-            res.raw.write(this.compat.formatSSE(errorChunk));
+            // Same in-band frame as a failure caught after the head is
+            // written, so the client sees one error shape with the
+            // message, whichever way the stream failed.
+            res.raw.write(this.compat.formatSSE(this.compat.formatError(500, event.error)));
             break;
           }
           const chunk = this.compat.formatStreamChunk(

@@ -208,6 +208,9 @@ describe('ChatCompletionsController', () => {
       mockCompat.formatStreamChunk.mockImplementation((e: any) => ({ chunk: e.delta }));
       mockCompat.formatSSE.mockImplementation((c: any) => `data: ${JSON.stringify(c)}\n\n`);
       mockCompat.formatSSEDone.mockReturnValue('data: [DONE]\n\n');
+      mockCompat.formatError.mockImplementation((status: number, message: string) => ({
+        error: { status, message },
+      }));
 
       await controller.chatCompletions({} as any, mockReq, mockRes);
 
@@ -216,8 +219,13 @@ describe('ChatCompletionsController', () => {
       
       const calls = mockResRaw.write.mock.calls;
       
-      // Check that the error chunk is formatted
-      const errorCall = calls.find((call: unknown[]) => String(call[0]).includes('finish_reason":"error"'));
+      // The error event is framed like a failure caught after the head:
+      // an in-band error object carrying the message.
+      expect(mockCompat.formatError).toHaveBeenCalledWith(500, 'Test error');
+      const errorCall = calls.find(
+        (call: unknown[]) =>
+          String(call[0]) === `data: ${JSON.stringify({ error: { status: 500, message: 'Test error' } })}\n\n`,
+      );
       expect(errorCall).toBeDefined();
 
       const neverReachedCall = calls.find((call: unknown[]) => String(call[0]).includes('Never reached'));
