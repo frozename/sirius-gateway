@@ -173,13 +173,25 @@ export function toCapabilityMatrix(
   providerName: string,
 ): ModelCapabilityMatrix {
   const rawId = info.id;
-  const { canonical, original, hadPrefix } = normalizeModelId(rawId);
+  const splash =
+    providerName === 'openai' &&
+    process.env.SIRIUS_QWEN_SPLASH === '1' &&
+    info.ownedBy === 'splash' &&
+    (rawId === 'mlx-community/Qwen4-35B-A3B-4bit' ||
+      rawId === 'local/Qwen4-35B-A3B-oQ4e-mtp' ||
+      rawId === 'Jundot/Qwen4-35B-A3B-oQ4h-mtp') &&
+    info.contextWindow === 524288;
+  const { canonical, original, hadPrefix } = splash
+    ? { canonical: rawId, original: rawId, hadPrefix: false }
+    : normalizeModelId(rawId);
   const embeddings = looksLikeEmbeddingModel(canonical);
   // When the upstream returns a `<prefix>/<name>` shape (Gemini's
   // `models/gemini-2.5-flash` is the canonical example), register the
   // unprefixed form as the canonical id and keep the prefixed form
   // in aliases so operators who hardcoded the raw id don't break.
-  const aliases = hadPrefix ? [canonical, original] : [canonical];
+  const aliases = splash
+    ? [rawId, 'Qwen4-35B-A3B-oQ4e-mtp']
+    : hadPrefix ? [canonical, original] : [canonical];
   return {
     modelId: canonical,
     provider: providerName,
@@ -187,7 +199,7 @@ export function toCapabilityMatrix(
     capabilities: {
       chat: !embeddings,
       streaming: !embeddings,
-      tools: false,
+      tools: splash,
       embeddings,
       vision: false,
       jsonMode: false,
@@ -196,8 +208,8 @@ export function toCapabilityMatrix(
     // specific weights each upstream serves. Routing uses this only
     // for cost scoring, and the downstream call still enforces the
     // actual limit.
-    contextWindow: 8_192,
-    maxOutputTokens: embeddings ? 0 : 4_096,
+    contextWindow: info.contextWindow ?? 8_192,
+    maxOutputTokens: embeddings ? 0 : splash ? 16_384 : 4_096,
   };
 }
 

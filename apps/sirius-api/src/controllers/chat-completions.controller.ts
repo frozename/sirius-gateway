@@ -54,7 +54,12 @@ export class ChatCompletionsController {
         for await (const event of stream) {
           if (aborted) break;
 
-          if (!firstChunkEmitted && (event.type === 'content_delta' || event.type === 'tool_call_delta')) {
+          if (
+            !firstChunkEmitted &&
+            (event.type === 'reasoning_delta' ||
+              event.type === 'content_delta' ||
+              event.type === 'tool_call_delta')
+          ) {
             const firstChunk = this.compat.formatFirstStreamChunk(responseId, request.model);
             res.raw.write(this.compat.formatSSE(firstChunk));
             firstChunkEmitted = true;

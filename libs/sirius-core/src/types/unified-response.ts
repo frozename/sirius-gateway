@@ -14,6 +14,8 @@ export interface UnifiedContent {
 }
 
 export interface UsageMetrics {
+  cachedTokens?: number;
+  reasoningTokens?: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;

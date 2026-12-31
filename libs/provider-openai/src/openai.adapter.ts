@@ -34,6 +34,12 @@ export class OpenAiAdapter implements AiProvider {
     private readonly baseUrl: string = 'https://api.openai.com',
   ) {}
 
+  private get localSplash(): boolean {
+    if (process.env.SIRIUS_QWEN_SPLASH !== '1') return false;
+    const url = new URL(this.baseUrl);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1';
+  }
+
   /** Returns true if an API key has been configured. */
   isConfigured(): boolean {
     return this.apiKey.length > 0;
@@ -45,13 +51,14 @@ export class OpenAiAdapter implements AiProvider {
     request: UnifiedAiRequest,
     context?: ProviderExecutionContext,
   ): Promise<UnifiedAiResponse> {
-    const openAiRequest = toOpenAiRequest({ ...request, stream: false });
+    const openAiRequest = toOpenAiRequest({ ...request, stream: false }, this.localSplash);
     const start = Date.now();
 
     const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify(openAiRequest),
+      ...(this.localSplash ? { redirect: 'error' as const } : {}),
       signal: context?.signal,
     });
 
@@ -74,12 +81,13 @@ export class OpenAiAdapter implements AiProvider {
     request: UnifiedAiRequest,
     signal?: AbortSignal,
   ): AsyncIterable<UnifiedStreamEvent> {
-    const openAiRequest = toOpenAiRequest({ ...request, stream: true });
+    const openAiRequest = toOpenAiRequest({ ...request, stream: true }, this.localSplash);
 
     const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify(openAiRequest),
+      ...(this.localSplash ? { redirect: 'error' as const } : {}),
       signal,
     });
 
@@ -149,6 +157,9 @@ export class OpenAiAdapter implements AiProvider {
       provider: this.name,
       created: m.created,
       ownedBy: m.owned_by,
+      ...(m.max_model_len && Number.isSafeInteger(m.max_model_len) && m.max_model_len > 0
+        ? { contextWindow: m.max_model_len }
+        : {}),
     }));
   }
 

@@ -10,9 +10,14 @@ import { RoutingService } from '@sirius/routing';
 import { ProviderRegistry } from '@sirius/core';
 
 async function bootstrap() {
+  const bodyLimit = Number(process.env.SIRIUS_BODY_LIMIT_BYTES ?? 1_048_576);
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1) {
+    throw new Error('SIRIUS_BODY_LIMIT_BYTES must be a positive integer');
+  }
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
     new FastifyAdapter({
+      bodyLimit,
       requestTimeout: 120_000,
     }),
     { bufferLogs: true },

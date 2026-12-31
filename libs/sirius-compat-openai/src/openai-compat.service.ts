@@ -149,6 +149,17 @@ export class OpenAiCompatService {
       };
     }
 
+    if (body.thinking_token_budget !== undefined) {
+      const budget = body.thinking_token_budget;
+      if (!Number.isSafeInteger(budget) || budget < -1 || budget > 524288) {
+        throw this.createHttpError(HttpStatus.BAD_REQUEST, 'Invalid thinking_token_budget', 'invalid_request_error', 'invalid_thinking_token_budget');
+      }
+      request.thinkingTokenBudget = budget;
+    }
+    if (typeof body.reasoning_effort === 'string') request.reasoningEffort = body.reasoning_effort;
+    if (typeof body.chat_template_kwargs?.reasoning_effort === 'string') {
+      request.templateEffort = body.chat_template_kwargs.reasoning_effort;
+    }
     if (body.temperature !== undefined) request.temperature = body.temperature;
     if (body.top_p !== undefined) request.topP = body.top_p;
 
@@ -403,6 +414,11 @@ export class OpenAiCompatService {
     };
 
     switch (event.type) {
+      case 'reasoning_delta':
+        return {
+          ...base,
+          choices: [{ index: 0, delta: { reasoning_content: event.delta }, finish_reason: null }],
+        };
       case 'content_delta': {
         return {
           ...base,
@@ -461,6 +477,12 @@ export class OpenAiCompatService {
           ...base,
           choices: [],
           usage: {
+            ...(event.usage.cachedTokens !== undefined
+              ? { prompt_tokens_details: { cached_tokens: event.usage.cachedTokens } }
+              : {}),
+            ...(event.usage.reasoningTokens !== undefined
+              ? { completion_tokens_details: { reasoning_tokens: event.usage.reasoningTokens } }
+              : {}),
             prompt_tokens: event.usage.inputTokens,
             completion_tokens: event.usage.outputTokens,
             total_tokens: event.usage.totalTokens,
@@ -564,6 +586,7 @@ export class OpenAiCompatService {
         object: 'model' as const,
         created: m.created ?? now,
         owned_by: m.ownedBy ?? m.provider,
+        ...(m.contextWindow ? { max_model_len: m.contextWindow } : {}),
       })),
     };
   }
@@ -658,6 +681,7 @@ export class OpenAiCompatService {
           content: msg.content ?? '',
         };
         if (msg.name) unified.name = msg.name;
+        if (typeof msg.reasoning_content === 'string') unified.reasoningContent = msg.reasoning_content;
         if (msg.tool_calls?.length) {
           unified.toolCalls = msg.tool_calls.map((tc) => ({
             id: tc.id,

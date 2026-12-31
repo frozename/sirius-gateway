@@ -1,6 +1,9 @@
 // ── Chat Completion Request ────────────────────────────────────────
 
 export interface OpenAiChatCompletionRequest {
+  thinking_token_budget?: number;
+  reasoning_effort?: string;
+  chat_template_kwargs?: { reasoning_effort?: string };
   model: string;
   messages: OpenAiMessage[];
   stream?: boolean;
@@ -36,6 +39,7 @@ export interface OpenAiUserMessage {
 }
 
 export interface OpenAiAssistantMessage {
+  reasoning_content?: string;
   role: 'assistant';
   content?: string | null;
   tool_calls?: OpenAiToolCallMsg[];
@@ -124,6 +128,8 @@ export interface OpenAiToolCallMsg {
 }
 
 export interface OpenAiUsage {
+  prompt_tokens_details?: { cached_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
@@ -147,6 +153,7 @@ export interface OpenAiChunkChoice {
 }
 
 export interface OpenAiChunkDelta {
+  reasoning_content?: string;
   role?: string;
   content?: string | null;
   tool_calls?: {
@@ -177,6 +184,7 @@ export interface OpenAiEmbeddingResponse {
 // ── Models ─────────────────────────────────────────────────────────
 
 export interface OpenAiModel {
+  max_model_len?: number;
   id: string;
   object: 'model';
   created: number;

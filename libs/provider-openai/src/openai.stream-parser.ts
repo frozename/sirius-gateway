@@ -79,7 +79,10 @@ function* processLine(line: string): Iterable<UnifiedStreamEvent> {
     return;
   }
 
-  const { delta, finish_reason } = choice;
+  const { delta = {}, finish_reason } = choice;
+  if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+    yield { type: 'reasoning_delta', delta: delta.reasoning_content };
+  }
 
   // Content delta
   if (delta.content) {
@@ -116,6 +119,8 @@ function toUsageEvent(chunk: OpenAiChatChunk): UnifiedStreamEvent | null {
   return {
     type: 'usage',
     usage: {
+      cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens,
+      reasoningTokens: chunk.usage.completion_tokens_details?.reasoning_tokens,
       inputTokens: chunk.usage.prompt_tokens,
       outputTokens: chunk.usage.completion_tokens,
       totalTokens: chunk.usage.total_tokens,

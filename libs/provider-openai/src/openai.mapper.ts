@@ -34,15 +34,15 @@ function mapContentPart(part: UnifiedContentPart): OpenAiContentPart {
   return { type: 'text', text: part.text ?? '' };
 }
 
-function mapMessage(msg: UnifiedMessage): OpenAiMessage {
+function mapMessage(msg: UnifiedMessage, splash: boolean): OpenAiMessage {
   const base: OpenAiMessage = {
     role: msg.role,
-    content:
-      typeof msg.content === 'string'
-        ? msg.content
-        : msg.content.map(mapContentPart),
+    content: typeof msg.content === 'string' ? msg.content : msg.content.map(mapContentPart),
   };
 
+  if (splash && msg.role === 'assistant' && msg.reasoningContent !== undefined) {
+    base.reasoning_content = msg.reasoningContent;
+  }
   if (msg.name) base.name = msg.name;
   if (msg.toolCallId) base.tool_call_id = msg.toolCallId;
   if (msg.toolCalls) base.tool_calls = msg.toolCalls;
@@ -50,13 +50,30 @@ function mapMessage(msg: UnifiedMessage): OpenAiMessage {
   return base;
 }
 
-export function toOpenAiRequest(unified: UnifiedAiRequest): OpenAiChatRequest {
+export function toOpenAiRequest(unified: UnifiedAiRequest, localSplash = false): OpenAiChatRequest {
+  const splash =
+    localSplash &&
+    (unified.model === 'mlx-community/Qwen4-35B-A3B-4bit' ||
+      unified.model === 'local/Qwen4-35B-A3B-oQ4e-mtp' ||
+      unified.model === 'Jundot/Qwen4-35B-A3B-oQ4h-mtp');
   const req: OpenAiChatRequest = {
     model: unified.model,
-    messages: unified.messages.map(mapMessage),
+    messages: unified.messages.map((msg) => mapMessage(msg, splash)),
     stream: unified.stream,
   };
 
+  if (splash) {
+    if (unified.thinkingTokenBudget !== undefined) {
+      req.thinking_token_budget = unified.thinkingTokenBudget;
+    } else if (unified.maxTokens === 16384 && unified.templateEffort === 'high') {
+      // Leave room for an answer or tool call when Pi requests high effort.
+      req.thinking_token_budget = 12288;
+    }
+  }
+
+  if (unified.reasoningEffort !== undefined) req.reasoning_effort = unified.reasoningEffort;
+  if (unified.templateEffort !== undefined)
+    req.chat_template_kwargs = { reasoning_effort: unified.templateEffort };
   if (unified.temperature !== undefined) req.temperature = unified.temperature;
   if (unified.topP !== undefined) req.top_p = unified.topP;
   if (unified.maxTokens !== undefined) req.max_tokens = unified.maxTokens;

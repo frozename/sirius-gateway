@@ -1,6 +1,7 @@
 /** OpenAI-specific request / response types (subset needed for the gateway). */
 
 export interface OpenAiMessage {
+  reasoning_content?: string;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | OpenAiContentPart[] | null;
   name?: string;
@@ -49,6 +50,9 @@ export interface OpenAiResponseFormat {
 }
 
 export interface OpenAiChatRequest {
+  thinking_token_budget?: number;
+  reasoning_effort?: string;
+  chat_template_kwargs?: { reasoning_effort?: string };
   model: string;
   messages: OpenAiMessage[];
   stream?: boolean;
@@ -79,6 +83,8 @@ export interface OpenAiChoice {
 }
 
 export interface OpenAiUsage {
+  prompt_tokens_details?: { cached_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
@@ -105,6 +111,7 @@ export interface OpenAiChunkToolCallDelta {
 }
 
 export interface OpenAiChunkDelta {
+  reasoning_content?: string;
   role?: string;
   content?: string | null;
   tool_calls?: OpenAiChunkToolCallDelta[];
@@ -146,6 +153,7 @@ export interface OpenAiModelList {
 }
 
 export interface OpenAiModel {
+  max_model_len?: number;
   id: string;
   object: string;
   created: number;
