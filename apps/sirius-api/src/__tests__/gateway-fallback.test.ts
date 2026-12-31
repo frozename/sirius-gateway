@@ -126,16 +126,18 @@ describe('GatewayService fallback chain', () => {
     expect(p2.seen.models).toEqual(['m4']);
   });
 
-  it('throws the routing reason when no provider was selected', async () => {
+  it('surfaces the routing reason when no provider was selected', async () => {
     const p1 = provider('p1', () => 'ok');
     const { service } = gateway([p1.provider], {
       selectedProvider: '',
       reason: 'no route for x',
     });
     await expect(service.createResponse(makeUnifiedRequest())).rejects.toThrow('no route for x');
-    await expect(collect(service.streamResponse(makeUnifiedRequest()))).rejects.toThrow(
-      'no route for x',
-    );
+    // Streaming callers get the same single error event an empty chain
+    // yields, not a throw, so the SSE layer frames both the same way.
+    expect(await collect(service.streamResponse(makeUnifiedRequest()))).toEqual([
+      { type: 'error', error: 'no route for x' },
+    ]);
     expect(p1.seen.models).toEqual([]);
   });
 

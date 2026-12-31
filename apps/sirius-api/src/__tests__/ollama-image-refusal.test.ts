@@ -172,7 +172,13 @@ describe('Ollama remote image URL refusal through the chat controller (#87)', ()
 
     const frames = written.join('').split('\n\n').filter((frame) => frame.startsWith('data: '));
     expect(frames.at(-1)).toBe('data: [DONE]');
-    expect(frames.some((frame) => frame.includes('"finish_reason":"error"'))).toBe(true);
+    const errorFrame = frames.find((frame) => frame.startsWith('data: {"error":'));
+    expect(errorFrame).toBeDefined();
+    const sent = JSON.parse(errorFrame!.slice('data: '.length)) as {
+      error: { message: string; type: string };
+    };
+    expect(sent.error.type).toBe('server_error');
+    expect(sent.error.message).toContain('data:<mime>;base64,');
     expect(upstreamHits).toBe(0);
   });
 });

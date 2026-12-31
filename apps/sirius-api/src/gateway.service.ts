@@ -134,7 +134,10 @@ export class GatewayService {
     });
 
     if (!decision.selectedProvider) {
-      throw new Error(decision.reason);
+      // Same in-band shape as an exhausted chain: the SSE head is
+      // already written, so a throw would be framed differently.
+      yield { type: 'error', error: decision.reason };
+      return;
     }
 
     const providers = this.buildProviderChain(decision);
