@@ -3,6 +3,7 @@ import type { FastifyReply } from 'fastify';
 import { OpenAiCompatService } from '@sirius/compat-openai';
 import { ModelRegistryService } from '@sirius/model-registry';
 import { GatewayService } from '../gateway.service';
+import { mergeModelLists } from './model-list';
 
 @Controller('v1/models')
 export class ModelsController {
@@ -15,25 +16,12 @@ export class ModelsController {
   @Get()
   async listModels(@Res() res: FastifyReply) {
     try {
-      const models = await this.gateway.listModels();
+      const live = await this.gateway.listModels();
 
-      // Merge with registry models for a complete list
-      const registryModels = this.modelRegistry.listModels().map((m) => ({
-        id: m.modelId,
-        provider: m.provider,
-        ownedBy: m.provider,
-      }));
+      // Merge live provider models with registry models, first entry per id wins
+      const models = mergeModelLists(live, this.modelRegistry.listModels());
 
-      // Deduplicate by id
-      const seen = new Set(models.map((m) => m.id));
-      for (const rm of registryModels) {
-        if (!seen.has(rm.id)) {
-          models.push(rm);
-          seen.add(rm.id);
-        }
-      }
-
-      const formatted = this.compat.formatModelList(models);
+      const formatted = this.compat.formatModelList([...models]);
       return res.send(formatted);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Internal server error';
